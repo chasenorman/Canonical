@@ -25,7 +25,15 @@ pub fn div(a: f64, b: f64, prior: f64, breakpoint: f64) -> f64 {
     return prior * (1.0 - amount) + (a / b) * amount;
 }
 
+/// The share of the utility of an argument that counts toward its element.
+pub const FORESIGHT: f64 = 0.75;
+
 impl MetaInfo {
+    /// The average utility of the frames of this goal last round.
+    pub fn utility(&self) -> f64 {
+        div(self.current_stats.utility, self.current_stats.frames as f64, 10f64.ln(), 10.0)
+    }
+
     /// The entropy of an unassigned metavariable.
     pub fn difficulty(&self) -> f64 {
         if self.has_rigid_equation { return 1.0 }

@@ -59,7 +59,7 @@ fn select_next(component: &[W<Meta>], infos: &[MetaInfo]) -> usize {
 
     let mut best = eligible.pop().expect("No eligible mvars!");
     for i in eligible.into_iter() {
-        if infos[i].difficulty() > infos[best].difficulty() {
+        if infos[i].utility() > infos[best].utility() {
             best = i;
         }
     }

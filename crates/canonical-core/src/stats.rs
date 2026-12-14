@@ -112,25 +112,30 @@ pub struct MetaStats {
 
     pub attempts: u32,
     pub failures: u32,
-    pub log_entropy_gain: f64
+    /// The frames of this round that tried every element, and the sum of their utilities.
+    pub frames: u32,
+    pub utility: f64
 }
 
 impl MetaStats {
     /// `MetaStats` with no information. 
     pub fn new() -> Self {
-        MetaStats { steps: 0.0, attempts: 0, failures: 0, log_entropy_gain: 0.0, completed_count: 0 }
+        MetaStats { steps: 0.0, attempts: 0, failures: 0, frames: 0, utility: 0.0, completed_count: 0 }
     }
 
     /// Add the metavariable lifetime `info` to the statistics.
-    pub fn accumulate(&mut self, entropy_gain: f64, info: &SearchInfo, unknown: bool) {
+    pub fn accumulate(&mut self, info: &SearchInfo, unknown: bool, utility: Option<f64>) {
         self.attempts += 1;
         self.steps += info.steps as f64;
         if info.completed {
             self.completed_count += 1;
         }
-        self.log_entropy_gain += entropy_gain.ln_1p();
         if !unknown {
             self.failures += 1;
+        }
+        if let Some(utility) = utility {
+            self.frames += 1;
+            self.utility += utility;
         }
     }
     
@@ -139,7 +144,8 @@ impl MetaStats {
         self.steps += stats.steps;
         self.attempts += stats.attempts;
         self.failures += stats.failures;
-        self.log_entropy_gain += stats.log_entropy_gain;
+        self.frames += stats.frames;
+        self.utility += stats.utility;
         self.completed_count += stats.completed_count;
     }
 }
@@ -213,6 +219,16 @@ impl AssignmentStats {
         self.completion_share += stats.completion_share;
         self.bushiness += stats.bushiness;
     }
+}
+
+/// Publish the statistics to the global maps. Utility is measured afresh each round.
+pub fn publish() {
+    META_CONTROL.take_tls();
+    let mut stats = META_CONTROL.take_acc(HashMap::default());
+    META_MAP.store(Arc::new(stats.clone()));
+    for stats in stats.values_mut() { (stats.frames, stats.utility) = (0, 0.0) }
+    META_CONTROL.take_acc(stats);
+    ASSIGNMENT_MAP.store(Arc::new(ASSIGNMENT_CONTROL.probe_tls()));
 }
 
 /// Reset all statistics information.

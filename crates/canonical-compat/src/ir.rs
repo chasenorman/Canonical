@@ -38,9 +38,12 @@ pub struct IREquation {
     #[serde(skip)]
     pub attribution: Vec<String>,
     pub is_redex: bool,
-    #[serde(default)]
+    /// Examples saved before this field existed treated every rule as speculative.
+    #[serde(default = "speculative")]
     pub speculative: bool
 }
+
+fn speculative() -> bool { true }
 
 /// A declaration, with a variable `name`, optional `typ`, and defining `equations`.
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
