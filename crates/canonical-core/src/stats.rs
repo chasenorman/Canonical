@@ -112,7 +112,7 @@ pub struct MetaStats {
 
     pub attempts: u32,
     pub failures: u32,
-    /// The frames of this round that tried every element, and the sum of their utilities.
+    /// The frames that tried every element, and the sum of the share of mass that each leaves.
     pub frames: u32,
     pub utility: f64
 }
@@ -135,7 +135,7 @@ impl MetaStats {
         }
         if let Some(utility) = utility {
             self.frames += 1;
-            self.utility += utility;
+            self.utility += (-utility).exp();
         }
     }
     
@@ -219,16 +219,6 @@ impl AssignmentStats {
         self.completion_share += stats.completion_share;
         self.bushiness += stats.bushiness;
     }
-}
-
-/// Publish the statistics to the global maps. Utility is measured afresh each round.
-pub fn publish() {
-    META_CONTROL.take_tls();
-    let mut stats = META_CONTROL.take_acc(HashMap::default());
-    META_MAP.store(Arc::new(stats.clone()));
-    for stats in stats.values_mut() { (stats.frames, stats.utility) = (0, 0.0) }
-    META_CONTROL.take_acc(stats);
-    ASSIGNMENT_MAP.store(Arc::new(ASSIGNMENT_CONTROL.probe_tls()));
 }
 
 /// Reset all statistics information.

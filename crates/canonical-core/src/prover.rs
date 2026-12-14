@@ -80,7 +80,7 @@ pub struct Prover {
 impl Frame {
     fn new(component: Component, parent: Option<W<Frame>>) -> Self {
         let depth = parent.as_ref().map_or(0, |parent| parent.borrow().depth + 1);
-        Frame { total_weight: 0.0, component, fuel: 0.0, extra_entropy: 0.0, parent, depth, domain: Vec::new(), stats: SearchInfo::new_branch(), children: None, unknown: false, utility: 1e4f64.ln(), solutions: Vec::new() }
+        Frame { total_weight: 0.0, component, fuel: 0.0, extra_entropy: 0.0, parent, depth, domain: Vec::new(), stats: SearchInfo::new_branch(), children: None, unknown: false, utility: f64::INFINITY, solutions: Vec::new() }
     }
 
     pub fn initialize(&mut self, fuel: f64, extra_entropy: f64) {
@@ -131,17 +131,17 @@ impl Frame {
     /// Adds new statistics information to the original `bin` of this metavariable.
     pub fn log(&self) {
         META_CONTROL.with_data_mut(|map| 
-            map.entry(self.component.next.bin).or_insert_with(MetaStats::new).accumulate(&self.stats, self.unknown, self.domain.is_empty().then_some(self.utility)));
+            map.entry(self.component.next.bin).or_insert_with(MetaStats::new).accumulate(&self.stats, self.unknown, self.domain.is_empty().then_some(0.75 * self.utility)));
     }
 
-    /// Lowers `utility` to that of the element assigned: its change of entropy to `entropy`,
-    /// and a share of the utility of its best argument to step.
+    /// Lowers `utility` to that of the element assigned: its change of entropy to `entropy`
+    /// and the utility of its best argument to step.
     fn weigh(&mut self, entropy: f64) {
         // An element with no components leaves an entropy of 1.
         let gain = (entropy.max(1.0) / self.component.meta_entropy).ln();
         let args = &self.component.next.meta.borrow().assignment.as_ref().unwrap().args;
         let best = args.iter().map(|arg| MetaInfo::new(arg.downgrade()).utility()).reduce(f64::max);
-        self.utility = self.utility.min(gain + 0.75 * best.unwrap_or(0.0));
+        self.utility = self.utility.min(gain + best.unwrap_or(0.0));
     }
 }
 
@@ -235,7 +235,8 @@ impl Prover {
                     terms = root.borrow().terms();
                     solutions = root.borrow_mut().solutions.drain(..).collect();
                     fuel *= 3.0;
-                    publish();
+                    META_MAP.store(Arc::new(META_CONTROL.probe_tls()));
+                    ASSIGNMENT_MAP.store(Arc::new(ASSIGNMENT_CONTROL.probe_tls()));
                     self.round(fuel, verbose);
                 }
                 // Enough terms, interrupted, or exhausted: there is no further term at any depth.

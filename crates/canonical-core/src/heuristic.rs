@@ -25,13 +25,10 @@ pub fn div(a: f64, b: f64, prior: f64, breakpoint: f64) -> f64 {
     return prior * (1.0 - amount) + (a / b) * amount;
 }
 
-/// The share of the utility of an argument that counts toward its element.
-pub const FORESIGHT: f64 = 0.75;
-
 impl MetaInfo {
-    /// The average utility of the frames of this goal last round.
+    /// The negative log of the average share of mass that a frame of this goal leaves.
     pub fn utility(&self) -> f64 {
-        div(self.current_stats.utility, self.current_stats.frames as f64, 10f64.ln(), 10.0)
+        -div(self.current_stats.utility, self.current_stats.frames as f64, 0.1, 10.0).ln()
     }
 
     /// The entropy of an unassigned metavariable.
