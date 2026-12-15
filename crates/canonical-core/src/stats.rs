@@ -49,9 +49,7 @@ pub struct MetaInfo {
     pub has_rigid_equation: bool,
     pub bin: usize,
     /// The `MetaStats` for `bin`.
-    pub current_stats: MetaStats,
-    /// The sum of `stats` for all possible future bins of this metavariable. 
-    pub future_stats: MetaStats
+    pub current_stats: MetaStats
 }
 
 impl MetaInfo {
@@ -62,13 +60,7 @@ impl MetaInfo {
         let goal = meta.borrow().typ.as_ref().unwrap().0.borrow().index;
         let bin = goal << 1 | has_rigid_equation as usize;
         let current_stats = META_MAP.load().get(&bin).map(|x| x.clone()).unwrap_or_else(MetaStats::new);
-        let mut future_stats = if has_rigid_equation { MetaStats::new() } else {
-            let rigid_bin = goal << 1 | 1;
-            META_MAP.load().get(&rigid_bin).map(|x| x.clone()).unwrap_or_else(MetaStats::new)
-        };
-        future_stats.add(current_stats.clone());
-
-        MetaInfo { meta, has_rigid_equation, bin, current_stats, future_stats }
+        MetaInfo { meta, has_rigid_equation, bin, current_stats }
     }
 }
 
@@ -104,7 +96,6 @@ impl SearchInfo {
 /// Statistics for a metavariable bin. 
 #[derive(Clone, Debug)]
 pub struct MetaStats {
-    pub attempts: u32,
     /// The frames that tried every element, and the sum of the share of mass that each leaves.
     pub frames: u32,
     pub utility: f64,
@@ -117,16 +108,13 @@ pub struct MetaStats {
 impl MetaStats {
     /// `MetaStats` with no information. 
     pub fn new() -> Self {
-        MetaStats { attempts: 0, frames: 0, utility: 0.0, dropped: 0, solved: 0, cost: 0.0 }
+        MetaStats { frames: 0, utility: 0.0, dropped: 0, solved: 0, cost: 0.0 }
     }
 
-    /// Add a frame that stepped its last element.
-    pub fn accumulate(&mut self, utility: Option<f64>) {
-        self.attempts += 1;
-        if let Some(utility) = utility {
-            self.frames += 1;
-            self.utility += (-utility).exp();
-        }
+    /// Add a frame that tried every element, with its `utility`.
+    pub fn accumulate(&mut self, utility: f64) {
+        self.frames += 1;
+        self.utility += (-utility).exp();
     }
 
     /// Add a frame as it is dropped, with the `cost` of its cheapest solution.
@@ -140,7 +128,6 @@ impl MetaStats {
     
     /// Add `stats` into `self`.
     pub fn add(&mut self, stats: MetaStats) {
-        self.attempts += stats.attempts;
         self.frames += stats.frames;
         self.utility += stats.utility;
         self.dropped += stats.dropped;

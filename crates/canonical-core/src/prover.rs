@@ -130,10 +130,12 @@ impl Frame {
         return self.fuel < self.component.meta_entropy + self.extra_entropy;
     }
 
-    /// Adds new statistics information to the original `bin` of this metavariable.
+    /// Adds the utility of a frame that tried every element to the original `bin` of its metavariable.
     pub fn log(&self) {
-        META_CONTROL.with_data_mut(|map| 
-            map.entry(self.component.next.bin).or_insert_with(MetaStats::new).accumulate(self.domain.is_empty().then_some(0.75 * self.utility)));
+        if self.domain.is_empty() {
+            META_CONTROL.with_data_mut(|map|
+                map.entry(self.component.next.bin).or_insert_with(MetaStats::new).accumulate(0.75 * self.utility));
+        }
     }
 
     /// Lowers `utility` to that of the element assigned: its change of entropy to `entropy`

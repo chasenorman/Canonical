@@ -45,7 +45,7 @@ fn entropy(infos: &[MetaInfo]) -> f64 {
     infos.iter().map(|info| info.difficulty()).product()
 }
 
-fn independent(mvar: &W<Meta>) -> bool {
+pub fn independent(mvar: &W<Meta>) -> bool {
     mvar.borrow().dependence == 0 && mvar.borrow().parent.as_ref().is_none_or(independent)
 }
 

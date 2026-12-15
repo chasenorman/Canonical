@@ -1,4 +1,5 @@
 use crate::stats::*;
+use crate::independence::independent;
 use crate::core::Decl;
 use crate::memory::W;
 use arc_swap::ArcSwap;
@@ -32,17 +33,13 @@ impl MetaInfo {
     }
 
     /// The entropy of an unassigned metavariable: the fuel that a solution of its frame costs,
-    /// over the share of its frames that have one.
+    /// over the share of its frames that have one. One with a rigid equation, or in the type
+    /// of another metavariable, is left to its equation.
     pub fn difficulty(&self) -> f64 {
-        if self.has_rigid_equation { return 1.0 }
+        if self.has_rigid_equation || !independent(&self.meta) { return 1.0 }
         let stats = &self.current_stats;
-        // `current_stats` is of the non-rigid bin alone, `future_stats` of both.
-        let prob_non_rigid = div(stats.attempts as f64, self.future_stats.attempts as f64, 1.0, 100.0);
         let cost = div(stats.cost, stats.solved as f64, 10f64.ln(), 100.0).exp();
         let solved = div(stats.solved as f64, stats.dropped as f64, 1.0, 100.0).max(1e-3);
-
-        // We take the weighted average of 1 and the cost of a solution,
-        // weighted by the probability that this metavariable obtains a rigid equation.
-        ((1.0 - prob_non_rigid) + prob_non_rigid * cost / solved).clamp(1.0, 1000.0)
+        (cost / solved).clamp(1.0, 1000.0)
     }
 }
