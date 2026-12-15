@@ -17,29 +17,16 @@ pub static META_MAP: Lazy<ArcSwap<HashMap<usize, MetaStats>>> = Lazy::new(|| Arc
 pub static META_CONTROL: Lazy<Control<HashMap<usize, MetaStats>, HashMap<usize, MetaStats>>> = 
     Lazy::new(|| Control::new(&LOCAL_META_MAP, HashMap::default(), HashMap::default, meta_op));
 
-/// Global map from assignment bucket to `AssignmentStats`
-pub static ASSIGNMENT_MAP: Lazy<ArcSwap<HashMap<usize, AssignmentStats>>> = Lazy::new(|| ArcSwap::from_pointee(HashMap::default()));
-pub static ASSIGNMENT_CONTROL: Lazy<Control<HashMap<usize, AssignmentStats>, HashMap<usize, AssignmentStats>>> = 
-    Lazy::new(|| Control::new(&LOCAL_ASSIGNMENT_MAP, HashMap::default(), HashMap::default, assignment_op));
-
 
 thread_local! {
     /// Local maps where statistics are tabulated. These will be periodically accumulated into the global maps. 
     pub static LOCAL_META_MAP: Holder<HashMap<usize, MetaStats>, HashMap<usize, MetaStats>> = Holder::new();
-    pub static LOCAL_ASSIGNMENT_MAP: Holder<HashMap<usize, AssignmentStats>, HashMap<usize, AssignmentStats>> = Holder::new();
 }
 
 /// Reduce operation for `LOCAL_META_MAP`s.  
 pub fn meta_op(data: HashMap<usize, MetaStats>, acc: &mut HashMap<usize, MetaStats>, _: ThreadId) {
     for (key, stats) in data {
         acc.entry(key).or_insert_with(MetaStats::new).add(stats);
-    }
-}
-
-/// Reduce operation for `LOCAL_ASSIGNMENT_MAP`s.  
-pub fn assignment_op(data: HashMap<usize, AssignmentStats>, acc: &mut HashMap<usize, AssignmentStats>, _: ThreadId) {
-    for (key, stats) in data {
-        acc.entry(key).or_insert_with(AssignmentStats::new).add(stats);
     }
 }
 
@@ -141,9 +128,6 @@ pub struct AssignmentInfo {
     pub meta: W<Meta>,
     pub constraints_generated: usize,
     pub had_rigid_equation: bool,
-    pub has_rigid_type: bool,
-    bin: usize,
-    pub stats: AssignmentStats,
     /// The model's weight of the assigned premise for the goal: its share of the frame's fuel.
     pub weight: f64
 }
@@ -153,57 +137,11 @@ impl AssignmentInfo {
     pub fn new(meta: W<Meta>) -> Self {
         let constraints_generated = meta.borrow().assignment.as_ref().unwrap().changes.len();
         let had_rigid_equation = meta.borrow().had_rigid_equation;
-        let has_rigid_type = meta.borrow().assignment.as_ref().unwrap().has_rigid_type;
-        // Bins are keyed by the indices of the goal and the assigned premise, with the low bit for `has_rigid_type`.
         let goal = meta.borrow().typ.as_ref().unwrap().0.clone();
         let premise = meta.borrow().assignment.as_ref().unwrap().decl.clone();
-        let bin = goal.borrow().index << 33 | premise.borrow().index << 1 | has_rigid_type as usize;
-        let stats = ASSIGNMENT_MAP.load().get(&bin).map(|x| x.clone()).unwrap_or_else(AssignmentStats::new);
         let weight = weight(&goal, &premise);
 
-        AssignmentInfo { meta, constraints_generated, had_rigid_equation, has_rigid_type, bin, stats, weight }
-    }
-
-    /// Adds new statistics information to the original `bin` of this assignment.
-    pub fn log(&self, completion_share: bool, ever_completed: bool) {
-        ASSIGNMENT_CONTROL.with_data_mut(|map| 
-            map.entry(self.bin).or_insert_with(AssignmentStats::new).accumulate(completion_share, ever_completed));
-    }
-}
-
-/// Statistics for an assignment bin. 
-#[derive(Clone)]
-pub struct AssignmentStats {
-    pub count: u32,
-    pub completion_count: u32,
-    pub completion_share: u32,
-    pub bushiness: f64
-}
-
-impl AssignmentStats {
-    /// `AssignmentStats` with no information.
-    pub fn new() -> Self {
-        AssignmentStats { count: 0, completion_count: 0, completion_share: 0, bushiness: 0.0 }
-    }
-
-    /// Add the `result` from the DFS subtree to the statistics.
-    fn accumulate(&mut self, completion_share: bool, ever_completed: bool) {
-        self.count += 1;
-        // self.bushiness += result.unknown_count as f64 / (result.steps + result.unknown_count) as f64;
-        if ever_completed {
-            self.completion_count += 1;
-            if completion_share {
-                self.completion_share += 1;
-            }
-        }
-    }
-    
-    /// Add `stats` into `self`.
-    pub fn add(&mut self, stats: AssignmentStats) {
-        self.count += stats.count;
-        self.completion_count += stats.completion_count;
-        self.completion_share += stats.completion_share;
-        self.bushiness += stats.bushiness;
+        AssignmentInfo { meta, constraints_generated, had_rigid_equation, weight }
     }
 }
 
@@ -214,8 +152,5 @@ pub fn reset() {
     META_CONTROL.take_tls();
     META_CONTROL.take_acc(HashMap::default());
     META_MAP.store(Arc::new(HashMap::default()));
-    ASSIGNMENT_CONTROL.take_tls();
-    ASSIGNMENT_CONTROL.take_acc(HashMap::default());
-    ASSIGNMENT_MAP.store(Arc::new(HashMap::default()));
     NUM_JOBS.store(0, Ordering::Release);
 }

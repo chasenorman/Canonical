@@ -240,7 +240,6 @@ impl Prover {
                     solutions = root.borrow_mut().solutions.drain(..).collect();
                     fuel *= 3.0;
                     META_MAP.store(Arc::new(META_CONTROL.probe_tls()));
-                    ASSIGNMENT_MAP.store(Arc::new(ASSIGNMENT_CONTROL.probe_tls()));
                     self.round(fuel, verbose);
                 }
                 // Enough terms, interrupted, or exhausted: there is no further term at any depth.

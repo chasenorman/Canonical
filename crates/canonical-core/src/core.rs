@@ -96,8 +96,6 @@ pub struct Assignment {
     pub changes: Vec<W<Meta>>,
     pub _owned_linked: Vec<S<Linked>>, // never accessed, only used for ownership.
 
-    /// True if the codomain of `head` is not stuck on a metavariable, for heuristics.
-    pub has_rigid_type: bool,
     pub var_type: Option<Type>,
 
     pub typing_involved: Vec<W<Meta>>,
@@ -169,6 +167,7 @@ impl Meta {
 
         if !assn.decl.borrow().redexes.iter().all(|redex|
             RedexConstraint {
+                root: this.clone(),
                 instructions: WVec::new(redex),
                 position: 0,
                 blame: this.clone(),
@@ -269,6 +268,7 @@ pub struct Equation {
 
 #[derive(Clone)]
 pub struct RedexConstraint {
+    pub root: W<Meta>,
     pub instructions: WVec<Instruction>,
     pub position: usize,
     /// The metavariable this constraint is currently walking from.
@@ -294,6 +294,7 @@ impl Constraint for RedexConstraint {
             i += 1;
         }
         constraints.push(Box::new(RedexConstraint {
+            root: self.root.clone(),
             instructions: self.instructions.clone(),
             position: i,
             blame: blame.clone(),
@@ -303,7 +304,7 @@ impl Constraint for RedexConstraint {
     }
 
     fn involved(&self) -> Box<dyn Iterator<Item = W<Meta>> + '_> {
-        Box::new(iter::empty()) // TODO
+        Box::new(iter::once(self.root.clone()))
     }
 }
 
