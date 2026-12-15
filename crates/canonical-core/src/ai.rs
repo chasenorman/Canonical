@@ -15,8 +15,8 @@ use burn::{Dispatch, DispatchDevice};
 use once_cell::sync::Lazy;
 
 use crate::core::{Decl, Position};
-use crate::heuristic::WEIGHTS;
 use crate::memory::W;
+use crate::stats::WEIGHTS;
 
 #[derive(Default)]
 pub struct Tokenization {

@@ -333,7 +333,6 @@ impl Prover {
     /// Fork the rest of `frame`'s domain if it has a factor of 1e6 in fuel to spare,
     /// or once the elements tried so far have taken many steps.
     fn parallelize(&self, frame: &Frame, max_depth: usize) -> bool {
-        // return false;
         let jobs = NUM_JOBS.load(Ordering::Relaxed);
         let rich = frame.depth + 4 < max_depth && frame.fuel > 1e6 * (frame.component.meta_entropy + frame.extra_entropy);
         jobs < 100 && frame.domain.len() > 2 && (rich || frame.stats.steps as usize > 100 * (jobs + 1))
@@ -461,13 +460,7 @@ impl Prover {
         self.backtrack(self.search_root.clone());
         Outcome::Interrupted
     }
-}
 
-unsafe impl Send for Prover {}
-unsafe impl Sync for Prover {}
-
-
-impl Prover {
     /// Rebuild the subtree of `orig_frame` on `new_frame`. `search_root` is the original
     /// frame whose copy becomes `self.search_root`, or `None` once inside it: only the
     /// leaves inside join `self.leaves`.
@@ -526,3 +519,6 @@ impl Prover {
         new_frame.borrow_mut().children = Some(children);
     }
 }
+
+unsafe impl Send for Prover {}
+unsafe impl Sync for Prover {}
