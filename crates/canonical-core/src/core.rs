@@ -94,6 +94,8 @@ pub struct Assignment {
     /// The model's weight of `decl` for the goal: its share of the frame's fuel.
     pub weight: f64,
 
+    /// The constraints to push onto `changes`, one each: empty while assigned.
+    pub constraints: Vec<Box<dyn Constraint>>,
     /// `changes` and `_owned_linked` allow us to return to the previous state during backtracking.
     pub changes: Vec<W<Meta>>,
     pub _owned_linked: Vec<S<Linked>>, // never accessed, only used for ownership.
@@ -147,9 +149,8 @@ impl Meta {
     }
 
     /// Checks that the assignment made to `self` does not violate a constraint.
-    /// If successful, outputs the new constraints and updates the `changes` of the assignment.
-    pub fn test_assignment(&mut self, this: W<Meta>) -> Option<Vec<Box<dyn Constraint>>> {
-        let mut new_constraints: Vec<Box<dyn Constraint>> = Vec::new();
+    /// If successful, updates the `constraints` and `changes` of the assignment.
+    pub fn test_assignment(&mut self, this: W<Meta>) -> bool {
         let assn = self.assignment.as_mut().unwrap();
 
         let premise_type = assn.var_type.as_ref().unwrap();
@@ -157,7 +158,7 @@ impl Meta {
 
         // check the type of `self` with the codomain of the `var_type
         if (!Equation { premise: premise_type.codomain(), goal: goal_type.codomain(), allow_redexes: false, parent: this.clone(), index: None }
-            .reduce(&mut new_constraints, &mut assn.changes, &mut assn._owned_linked)) { return None; }
+            .reduce(&mut assn.constraints, &mut assn.changes, &mut assn._owned_linked)) { return false }
 
         if !assn.decl.borrow().redexes.iter().all(|redex|
             RedexConstraint {
@@ -165,17 +166,17 @@ impl Meta {
                 instructions: WVec::new(redex),
                 position: 0,
                 blame: this.clone(),
-            }.reduce(&mut new_constraints, &mut assn.changes, &mut assn._owned_linked)
-        ) { return None }
+            }.reduce(&mut assn.constraints, &mut assn.changes, &mut assn._owned_linked)
+        ) { return false }
 
         if !self.constraints.iter().all(|c|
-            c.reduce(&mut new_constraints, &mut assn.changes, &mut assn._owned_linked)
-        ) { return None }
+            c.reduce(&mut assn.constraints, &mut assn.changes, &mut assn._owned_linked)
+        ) { return false }
 
         assn.typing_involved = goal_type.1.get_many(&goal_type.0.borrow().codomain_mvars);
         assn.typing_involved.extend(premise_type.1.get_many(&premise_type.0.borrow().codomain_mvars));
 
-        return Some(new_constraints);
+        true
     }
 
     pub fn codomain_dependence<const ADD: bool>(&self) {
@@ -185,11 +186,11 @@ impl Meta {
     }
 
     /// Perform an (already tested) assignment.
-    pub fn assign(&mut self, assn: Assignment, constraints: Vec<Box<dyn Constraint>>) {
+    pub fn assign(&mut self, assn: Assignment) {
         // store constraints with their stuck metavariable
-        self.assignment = Some(assn);
-        for (item, slot) in constraints.into_iter().zip(self.assignment.as_mut().unwrap().changes.iter_mut()) {
-            slot.borrow_mut().constraints.push(item)
+        let assn = self.assignment.insert(assn);
+        for (constraint, meta) in assn.constraints.drain(..).zip(&mut assn.changes) {
+            meta.borrow_mut().constraints.push(constraint)
         }
         self.codomain_dependence::<false>();
         for arg in &self.assignment.as_ref().unwrap().args {
@@ -198,36 +199,17 @@ impl Meta {
     }
 
     /// Unassign the metavariable, returning constraints to their pre-assignment state.
-    pub fn unassign(&mut self) -> (Assignment, Vec<Box<dyn Constraint>>) {
-        let assn = self.assignment.take().unwrap();
+    pub fn unassign(&mut self) -> Assignment {
+        let mut assn = self.assignment.take().unwrap();
         // Note that constraints on the same metavariable may change order.
-        let constraints: Vec<_> = assn.changes.iter()
-            .map(|meta| meta.clone().borrow_mut().constraints.pop().unwrap()).collect();
+        for meta in &mut assn.changes {
+            assn.constraints.push(meta.borrow_mut().constraints.pop().unwrap())
+        }
         self.codomain_dependence::<true>();
         for arg in &assn.args {
             arg.borrow().codomain_dependence::<false>();
         }
-        (assn, constraints)
-    }
-
-    pub fn pop_recursive(&mut self) {
-        if let Some(assn) = &mut self.assignment {
-            for mvar in assn.args.iter_mut() {
-                mvar.borrow_mut().pop_recursive();
-            }
-            for meta in assn.changes.iter_mut() {
-                meta.borrow_mut().constraints.pop();
-            }
-        }
-    }
-
-    pub fn unassign_recursive(&mut self) {
-        if let Some(assn) = &mut self.assignment {
-            for mvar in assn.args.iter_mut() {
-                mvar.borrow_mut().unassign_recursive();
-            }
-            self.assignment = None;
-        }
+        assn
     }
 }
 

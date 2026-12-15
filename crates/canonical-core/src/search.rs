@@ -26,7 +26,7 @@ impl Run {
 pub static EXPERIMENT: AtomicBool = AtomicBool::new(false);
 
 /// Construct and test the `Assignment` from refining `meta` with `head`.
-pub fn test(head: DeBruijnIndex, curr: W<Linked>, mut meta: W<Meta>) -> Option<Option<(Assignment, Vec<Box<dyn Constraint>>)>> {
+pub fn test(head: DeBruijnIndex, curr: W<Linked>, mut meta: W<Meta>) -> Option<Option<Assignment>> {
     let Some(context) = curr.borrow().node.entry.context.as_ref() else { return None };
     let Some(tb) = context.0.borrow().typ.as_ref().unwrap().borrow().bindings.borrow()[head.1].borrow().typ.as_ref() else { return None };
     let args: Vec<S<Meta>> = tb.borrow().args_metas(Some(meta.clone()));
@@ -36,17 +36,17 @@ pub fn test(head: DeBruijnIndex, curr: W<Linked>, mut meta: W<Meta>) -> Option<O
 
     let weight = weight(&meta.borrow().typ.as_ref().unwrap().0, &var_type.0);
     meta.borrow_mut().assignment = Some(Assignment {
-        head, args, decl: var_type.0.clone(), weight, changes: Vec::new(), _owned_linked,
+        head, args, decl: var_type.0.clone(), weight, constraints: Vec::new(), changes: Vec::new(), _owned_linked,
         var_type: Some(var_type.clone()),
         typing_involved: Vec::new(),
         equations_involved: Vec::new()
     });
 
-    let Some(constraints) = meta.clone().borrow_mut().test_assignment(meta.clone()) else {
+    if !meta.clone().borrow_mut().test_assignment(meta.clone()) {
         // Constraint violation.
         meta.borrow_mut().assignment = None;
         return Some(None);
-    };
+    }
     
     let mut assignment = meta.borrow_mut().assignment.take().unwrap();
 
@@ -73,5 +73,5 @@ pub fn test(head: DeBruijnIndex, curr: W<Linked>, mut meta: W<Meta>) -> Option<O
 
         arg.typ = Some(typ);
     }
-    Some(Some((assignment, constraints)))
+    Some(Some(assignment))
 }

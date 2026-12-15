@@ -53,8 +53,8 @@ pub async fn start_server(state: AppState) {
     axum::serve(listener, app).await.unwrap();
 }
 
-/// An assignment taken back from a frame: the arguments of `Meta::assign`, and the children.
-pub type Undone = (W<Frame>, Assignment, Vec<Box<dyn Constraint>>, Vec<S<Frame>>);
+/// An assignment taken back from a frame: the argument of `Meta::assign`, and the children.
+pub type Undone = (W<Frame>, Assignment, Vec<S<Frame>>);
 
 /// Internal state for the Axum webserver.
 pub struct AppState {
@@ -165,10 +165,10 @@ fn refine(prover: &mut Prover, meta: W<Meta>, head: DeBruijnIndex) -> Option<W<F
     let i = leaf(prover, &meta)?;
     let mut frame = prover.leaves[i].clone();
     let linked = meta.borrow().gamma.sub_es(head.0).linked.unwrap();
-    let (assn, constraints) = test(head, linked, meta.clone())??;
+    let assn = test(head, linked, meta.clone())??;
     frame.borrow_mut().component.next = MetaInfo::new(meta);
     frame.borrow_mut().initialize(1e4, 0.0);
-    let mut children = prover.assign(frame.clone(), assn, constraints);
+    let mut children = prover.assign(frame.clone(), assn);
     prover.leaves.swap_remove(i);
     for child in children.iter_mut() {
         child.borrow_mut().compute_domain();
@@ -189,8 +189,8 @@ async fn undo(State(state): State<Arc<Mutex<AppState>>>) -> Json<serde_json::Val
             current.leaves.retain(|leaf| !children.iter().any(|child| leaf.points_to(child)));
             current.leaves.push(frame.clone());
             current.completed.retain(|f| *f != frame);
-            let (assignment, constraints) = frame.borrow_mut().component.next.meta.borrow_mut().unassign();
-            (frame, assignment, constraints, children)
+            let assignment = frame.borrow_mut().component.next.meta.borrow_mut().unassign();
+            (frame, assignment, children)
         }).collect());
     }
     Json(json!({}))
@@ -201,8 +201,8 @@ async fn redo(State(state): State<Arc<Mutex<AppState>>>) -> Json<serde_json::Val
     let mut state = lock(&state);
     let AppState { current, undo, redo, .. } = &mut *state;
     if let Some(undone) = redo.pop() {
-        undo.push(undone.into_iter().rev().map(|(mut frame, assignment, constraints, children)| {
-            frame.borrow_mut().component.next.meta.borrow_mut().assign(assignment, constraints);
+        undo.push(undone.into_iter().rev().map(|(mut frame, assignment, children)| {
+            frame.borrow_mut().component.next.meta.borrow_mut().assign(assignment);
             current.leaves.retain(|leaf| *leaf != frame);
             current.leaves.extend(children.iter().map(S::downgrade));
             if children.is_empty() { current.completed.push(frame.clone()) }

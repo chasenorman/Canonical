@@ -237,7 +237,7 @@ impl IRSpine {
 
         let options = meta.borrow().gamma.iter().filter_map(|(db, linked)| {
             if let Some(Some(result)) = test(db, linked, meta.clone()) {
-                let name = result.0.decl.borrow().name.clone();
+                let name = result.decl.borrow().name.clone();
 
                 let (index, def) = match db.1 {
                     Index::Param(i) => (i, false),
@@ -281,7 +281,7 @@ impl IRSpine {
         }
  
         (Meta {
-            assignment: Some(Assignment { head, args, decl, weight: 1.0, changes: Vec::new(), _owned_linked: owned_linked, var_type: None,
+            assignment: Some(Assignment { head, args, decl, weight: 1.0, constraints: Vec::new(), changes: Vec::new(), _owned_linked: owned_linked, var_type: None,
                 typing_involved: Vec::new(), equations_involved: Vec::new() }),
             typ: None,
             gamma: es,

@@ -13,7 +13,7 @@ use crate::independence::{split, Component};
 pub static NUM_JOBS: AtomicUsize = AtomicUsize::new(0);
 
 pub struct Frame {
-    domain: Vec<(Assignment, Vec<Box<dyn Constraint>>)>,
+    domain: Vec<Assignment>,
     total_weight: f64,
     /// The steps taken by the elements tried so far.
     pub steps: u32,
@@ -41,7 +41,6 @@ pub struct Solution {
     /// The metavariable that the element is assigned to.
     meta: W<Meta>,
     assignment: Assignment,
-    constraints: Vec<Box<dyn Constraint>>,
     children: Vec<Vec<Solution>>
 }
 
@@ -101,7 +100,7 @@ impl Frame {
             self.component.next.meta.borrow().typ.as_ref().unwrap().0.clone()) {
             let attempt = test(db, linked, self.component.next.meta.clone());
             if let Some(Some(result)) = attempt {
-                total_weight += result.0.weight;
+                total_weight += result.weight;
                 domain.push(result);
             }
         }
@@ -111,7 +110,7 @@ impl Frame {
     }
 
     /// Construct the element of the domain with this `head`.
-    fn element(&self, head: DeBruijnIndex) -> (Assignment, Vec<Box<dyn Constraint>>) {
+    fn element(&self, head: DeBruijnIndex) -> Assignment {
         let meta = self.component.next.meta.clone();
         let linked = meta.borrow().gamma.sub_es(head.0).linked.unwrap();
         test(head, linked, meta).unwrap().unwrap()
@@ -180,13 +179,13 @@ impl Prover {
         }
     }
 
-    pub fn assign(&mut self, mut frame: W<Frame>, assn: Assignment, constraints: Vec<Box<dyn Constraint>>) -> Vec<S<Frame>> {
+    pub fn assign(&mut self, mut frame: W<Frame>, assn: Assignment) -> Vec<S<Frame>> {
         let mut unassigned = frame.borrow().component.unassigned.clone();
         unassigned.retain(|m| *m != frame.borrow().component.next.meta);
         unassigned.extend(assn.args.iter().map(|x| x.downgrade()));
         let fuel =  frame.borrow().fuel * (assn.weight / frame.borrow().total_weight);
         let extra_entropy =  frame.borrow().extra_entropy;
-        frame.borrow_mut().component.next.meta.borrow_mut().assign(assn, constraints);
+        frame.borrow_mut().component.next.meta.borrow_mut().assign(assn);
 
         let components = split(&unassigned);
         let sum: f64 = components.iter().map(|p| p.meta_entropy).sum();
@@ -262,9 +261,9 @@ impl Prover {
         let (Some(mut frame), Some(first)) = (frames.pop(), solutions.pop()) else { return done(self) };
         let rest = frames.len();
         let mut tried = Vec::new();
-        for Solution { mut meta, assignment, constraints, children } in first {
+        for Solution { mut meta, assignment, children } in first {
             frame.borrow_mut().component.next = MetaInfo::new(meta.clone());
-            let assigned = self.assign(frame.clone(), assignment, constraints);
+            let assigned = self.assign(frame.clone(), assignment);
             // The children of this element are assigned before the frames that remain.
             for child in &assigned { frames.push(child.downgrade()) }
             solutions.extend(children);
@@ -276,8 +275,8 @@ impl Prover {
             let children = solutions.split_off(rest);
             self.completed.retain(|f| *f != frame);
             frame.borrow_mut().children = None;
-            let (assignment, constraints) = meta.borrow_mut().unassign();
-            tried.push(Solution { meta, assignment, constraints, children });
+            let assignment = meta.borrow_mut().unassign();
+            tried.push(Solution { meta, assignment, children });
         }
         frames.push(frame);
         solutions.push(tried);
@@ -313,11 +312,11 @@ impl Prover {
                 }
             }
 
-            let (assignment, constraints) = frame.component.next.meta.borrow_mut().unassign();
+            let assignment = frame.component.next.meta.borrow_mut().unassign();
             // The element is solved by any choice of a solution for each child.
             if solutions.iter().all(|solutions| !solutions.is_empty()) {
                 frame.cost = frame.cost.min(cost * frame.total_weight / assignment.weight);
-                frame.solutions.push(Solution { meta: frame.component.next.meta.clone(), assignment, constraints, children: solutions });
+                frame.solutions.push(Solution { meta: frame.component.next.meta.clone(), assignment, children: solutions });
             }
             frame.steps += 1;
             frame.children = None;
@@ -335,8 +334,8 @@ impl Prover {
     }
 
     /// Assign an element, or record it as cut off if a child component exceeds its fuel.
-    fn try_assign(&mut self, mut frame: W<Frame>, assn: Assignment, constraints: Vec<Box<dyn Constraint>>) -> Option<Vec<S<Frame>>> {
-        let children = self.assign(frame.clone(), assn, constraints);
+    fn try_assign(&mut self, mut frame: W<Frame>, assn: Assignment) -> Option<Vec<S<Frame>>> {
+        let children = self.assign(frame.clone(), assn);
         if children.iter().any(|x| x.borrow().prune()) {
             frame.borrow_mut().component.next.meta.borrow_mut().unassign();
             frame.borrow_mut().steps += 1;
@@ -355,8 +354,8 @@ impl Prover {
         let mut domain = Vec::new();
         domain.append(&mut frame.borrow_mut().domain);
         let mut elements = Vec::new();
-        for (assn, constraints) in domain {
-            if let Some(children) = self.try_assign(frame.clone(), assn, constraints) {
+        for assn in domain {
+            if let Some(children) = self.try_assign(frame.clone(), assn) {
                 frame.borrow_mut().children = Some(children);
                 // A copy on fresh memory that searches under the copy of `frame`.
                 let mut prover = Self::new(self.decl.clone(), run.clone());
@@ -393,8 +392,8 @@ impl Prover {
     fn step(&mut self, mut frame: W<Frame>, max_depth: usize) -> bool {
         if frame.borrow().depth >= max_depth { frame.borrow_mut().unknown = true; return false }
         if self.parallelize(frame.borrow(), max_depth) { self.parallel_step(frame, max_depth); return true }
-        let Some((assn, constraints)) = frame.borrow_mut().domain.pop() else { return false };
-        let Some(mut children) = self.try_assign(frame.clone(), assn, constraints) else {
+        let Some(assn) = frame.borrow_mut().domain.pop() else { return false };
+        let Some(mut children) = self.try_assign(frame.clone(), assn) else {
             self.leaves.push(frame);
             return true;
         };
@@ -477,17 +476,17 @@ impl Prover {
         };
 
         // Reconstruct the element this frame assigned, on the fresh metavariable.
-        let (assn, constraints) = new_frame.borrow().element(orig_meta.borrow().assignment.as_ref().unwrap().head);
+        let assn = new_frame.borrow().element(orig_meta.borrow().assignment.as_ref().unwrap().head);
         // Under the search root, so are the elements left in its domain, while it is unassigned.
         if search_root.is_none() {
-            for (assignment, ..) in &orig_frame.borrow().domain {
+            for assignment in &orig_frame.borrow().domain {
                 let element = new_frame.borrow().element(assignment.head);
                 new_frame.borrow_mut().domain.push(element);
             }
         }
 
         // Replay the assignment: `split` yields the child frames in the original order.
-        let children = self.assign(new_frame.clone(), assn, constraints);
+        let children = self.assign(new_frame.clone(), assn);
         // Under the search root, the frame keeps its cutoff, and its children their statistics.
         if search_root.is_none() {
             new_frame.borrow_mut().unknown |= orig_frame.borrow().unknown;
