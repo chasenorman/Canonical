@@ -2,7 +2,6 @@ use Index::*;
 use crate::memory::{S, W, WVec};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::iter;
-use crate::stats::SearchInfo;
 use std::cell::RefCell;
 use std::ops::ControlFlow;
 use core::slice::Iter;
@@ -119,9 +118,6 @@ pub struct Meta {
 
     pub _owned_bindings: Option<S<Bindings>>, // exclusively for ownership purposes.
 
-    /// Statistics and heuristics information. A cloned metavariable starts with fresh (zero) `stats`,
-    /// so each parallel thread accumulates its own delta, and threads are merged by simple addition on join.
-    pub stats: SearchInfo,
     pub had_rigid_equation: bool,
     pub branching: f64,
     pub parent: Option<W<Meta>>,
@@ -141,7 +137,6 @@ impl Meta {
             bindings: typ.0.borrow().typ.as_ref().unwrap().borrow().bindings.clone(),
             from_original_problem: false,
             _owned_bindings: None,
-            stats: SearchInfo::new_branch(),
             had_rigid_equation: false,
             branching: 1.0,
             parent: None,
@@ -204,18 +199,16 @@ impl Meta {
     }
 
     /// Unassign the metavariable, returning constraints to their pre-assignment state.
-    pub fn unassign(&mut self) -> (SearchInfo, Assignment, Vec<Box<dyn Constraint>>) {
-        let mut result = SearchInfo::new_meta();
+    pub fn unassign(&mut self) -> (Assignment, Vec<Box<dyn Constraint>>) {
         let assn = self.assignment.take().unwrap();
         // Note that constraints on the same metavariable may change order.
         let constraints: Vec<_> = assn.changes.iter()
             .map(|meta| meta.clone().borrow_mut().constraints.pop().unwrap()).collect();
         self.codomain_dependence::<true>();
         for arg in &assn.args {
-            result.add_arg(&arg.borrow().stats);
             arg.borrow().codomain_dependence::<false>();
         }
-        (result, assn, constraints)
+        (assn, constraints)
     }
 
     pub fn pop_recursive(&mut self) {
@@ -781,7 +774,6 @@ impl Meta {
                 bindings: self.bindings.borrow()[Index::Param(i)].borrow().typ.as_ref().unwrap().borrow().bindings.clone(),
                 from_original_problem: false,
                 _owned_bindings: None,
-                stats: SearchInfo::new_branch(),
                 had_rigid_equation: false,
                 branching: 1.0,
                 parent: parent.clone(),

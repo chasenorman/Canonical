@@ -8,7 +8,7 @@ use std::fmt;
 use serde::{Serialize, Deserialize};
 use std::fs::File;
 use crate::reduction::*;
-use canonical_core::stats::{SearchInfo, reset_weights};
+use canonical_core::stats::reset_weights;
 use std::any::Any;
 use std::collections::HashSet;
 use canonical_core::core::Index::Param;
@@ -289,7 +289,6 @@ impl IRSpine {
             bindings: bindings.downgrade(),
             from_original_problem: true,
             _owned_bindings: Some(bindings),
-            stats: SearchInfo::new_branch(),
             had_rigid_equation: false,
             branching: 1.0,
             parent: None,

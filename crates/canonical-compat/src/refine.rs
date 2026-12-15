@@ -189,7 +189,7 @@ async fn undo(State(state): State<Arc<Mutex<AppState>>>) -> Json<serde_json::Val
             current.leaves.retain(|leaf| !children.iter().any(|child| leaf.points_to(child)));
             current.leaves.push(frame.clone());
             current.completed.retain(|f| *f != frame);
-            let (_, assignment, constraints) = frame.borrow_mut().component.next.meta.borrow_mut().unassign();
+            let (assignment, constraints) = frame.borrow_mut().component.next.meta.borrow_mut().unassign();
             (frame, assignment, constraints, children)
         }).collect());
     }

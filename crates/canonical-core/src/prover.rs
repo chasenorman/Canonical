@@ -15,7 +15,8 @@ pub static NUM_JOBS: AtomicUsize = AtomicUsize::new(0);
 pub struct Frame {
     domain: Vec<(Assignment, Vec<Box<dyn Constraint>>, AssignmentInfo)>,
     total_weight: f64,
-    stats: SearchInfo,
+    /// The steps taken by the elements tried so far.
+    pub steps: u32,
     pub component: Component,
     fuel: f64,
     extra_entropy: f64,
@@ -82,7 +83,7 @@ pub struct Prover {
 impl Frame {
     fn new(component: Component, parent: Option<W<Frame>>) -> Self {
         let depth = parent.as_ref().map_or(0, |parent| parent.borrow().depth + 1);
-        Frame { total_weight: 0.0, component, fuel: 0.0, extra_entropy: 0.0, parent, depth, domain: Vec::new(), stats: SearchInfo::new_branch(), children: None, unknown: false, utility: f64::INFINITY, cost: f64::INFINITY, solutions: Vec::new() }
+        Frame { total_weight: 0.0, component, fuel: 0.0, extra_entropy: 0.0, parent, depth, domain: Vec::new(), steps: 0, children: None, unknown: false, utility: f64::INFINITY, cost: f64::INFINITY, solutions: Vec::new() }
     }
 
     pub fn initialize(&mut self, fuel: f64, extra_entropy: f64) {
@@ -273,7 +274,7 @@ impl Prover {
             let children = solutions.split_off(rest);
             self.completed.retain(|f| *f != frame);
             frame.borrow_mut().children = None;
-            let (_, assn, constraints) = info.meta.clone().borrow_mut().unassign();
+            let (assn, constraints) = info.meta.clone().borrow_mut().unassign();
             tried.push(Solution { element: (assn, constraints, info), children });
         }
         frames.push(frame);
@@ -281,12 +282,7 @@ impl Prover {
         ControlFlow::Continue(())
     }
 
-    pub fn stats(&mut self) -> SearchInfo {
-        self.backtrack(self.search_root.clone());
-        self.search_root.borrow().stats.clone()
-    }
-
-    fn backtrack(&mut self, mut parent: W<Frame>) {
+    pub fn backtrack(&mut self, mut parent: W<Frame>) {
         // Post-condition:
         // 1) All frames with frame.parent as an ancestor are unassigned and dropped
         // 2) frame.parent is unassigned and added back to self.leaves
@@ -301,8 +297,7 @@ impl Prover {
                 META_CONTROL.with_data_mut(|map| map.entry(child.borrow().component.next.bin)
                     .or_insert_with(MetaStats::new).retire(child.borrow().cost));
                 solutions.push(child.downgrade().borrow_mut().solutions.drain(..).collect::<Vec<_>>());
-                child.downgrade().borrow_mut().component.next.meta.borrow_mut().stats
-                    .add_branch(&child.downgrade().borrow().stats);
+                frame.steps += child.borrow().steps;
 
                 // By our post-condition, child will now be unassigned and added to
                 // self.leaves, so we should remove it from self.leaves. We
@@ -317,13 +312,13 @@ impl Prover {
             }
 
             let info = AssignmentInfo::new(frame.component.next.meta.clone());
-            let (stats, assn, constraints) = frame.component.next.meta.borrow_mut().unassign();
+            let (assn, constraints) = frame.component.next.meta.borrow_mut().unassign();
             // The element is solved by any choice of a solution for each child.
             if solutions.iter().all(|solutions| !solutions.is_empty()) {
                 frame.cost = frame.cost.min(cost * frame.total_weight / info.weight);
                 frame.solutions.push(Solution { element: (assn, constraints, info), children: solutions });
             }
-            frame.stats.add_branch(&stats);
+            frame.steps += 1;
             frame.children = None;
             self.completed.retain(|f| *f != parent);
             self.leaves.push(parent);
@@ -335,15 +330,15 @@ impl Prover {
     fn parallelize(&self, frame: &Frame, max_depth: usize) -> bool {
         let jobs = NUM_JOBS.load(Ordering::Relaxed);
         let rich = frame.depth + 4 < max_depth && frame.fuel > 1e6 * (frame.component.meta_entropy + frame.extra_entropy);
-        jobs < 100 && frame.domain.len() > 2 && (rich || frame.stats.steps as usize > 100 * (jobs + 1))
+        jobs < 100 && frame.domain.len() > 2 && (rich || frame.steps as usize > 100 * (jobs + 1))
     }
 
     /// Assign an element, or record it as cut off if a child component exceeds its fuel.
     fn try_assign(&mut self, mut frame: W<Frame>, assn: Assignment, constraints: Vec<Box<dyn Constraint>>, info: &AssignmentInfo) -> Option<Vec<S<Frame>>> {
         let children = self.assign(frame.clone(), assn, constraints, info);
         if children.iter().any(|x| x.borrow().prune()) {
-            let (stats, ..) = frame.borrow_mut().component.next.meta.borrow_mut().unassign();
-            frame.borrow_mut().stats.add_branch(&stats);
+            frame.borrow_mut().component.next.meta.borrow_mut().unassign();
+            frame.borrow_mut().steps += 1;
             frame.borrow_mut().unknown = true;
             return None
         }
@@ -368,7 +363,7 @@ impl Prover {
                 prover.replay(prover.root.downgrade(), self.root.downgrade(), Some(&frame));
                 provers.push(prover);
                 frame.borrow_mut().children = None;
-                let (_, assn, constraints) = frame.borrow_mut().component.next.meta.borrow_mut().unassign();
+                let (assn, constraints) = frame.borrow_mut().component.next.meta.borrow_mut().unassign();
                 elements.push((assn, constraints, info));
             }
         }
@@ -389,12 +384,7 @@ impl Prover {
                 Outcome::Exhausted => frame.borrow_mut().unknown |= root.unknown,
                 Outcome::Interrupted => frame.borrow_mut().domain.push(element)
             }
-            frame.borrow_mut().stats.add_branch(&root.stats);
-            // Each prover began the metavariables of `frame` at zero.
-            for j in 0..root.component.unassigned.len() {
-                let mut meta = frame.borrow().component.unassigned[j].clone();
-                meta.borrow_mut().stats.add_branch(&root.component.unassigned[j].borrow().stats);
-            }
+            frame.borrow_mut().steps += root.steps;
         }
         if frame.borrow().children.is_none() { self.leaves.push(frame) }
     }
@@ -498,18 +488,12 @@ impl Prover {
 
         // Replay the assignment: `split` yields the child frames in the original order.
         let children = self.assign(new_frame.clone(), assn, constraints, &info);
-        // Under the search root, the frame keeps its cutoff, and the frames and metavariables
-        // of the assignment keep their statistics.
+        // Under the search root, the frame keeps its cutoff, and its children their statistics.
         if search_root.is_none() {
             new_frame.borrow_mut().unknown |= orig_frame.borrow().unknown;
             for i in 0..children.len() {
-                children[i].downgrade().borrow_mut().stats = orig_children[i].borrow().stats.clone();
+                children[i].downgrade().borrow_mut().steps = orig_children[i].borrow().steps;
                 children[i].downgrade().borrow_mut().utility = orig_children[i].borrow().utility;
-            }
-            let args = &meta.borrow().assignment.as_ref().unwrap().args;
-            let orig_args = &orig_meta.borrow().assignment.as_ref().unwrap().args;
-            for i in 0..args.len() {
-                args[i].downgrade().borrow_mut().stats = orig_args[i].borrow().stats.clone();
             }
             if children.is_empty() { self.completed.push(new_frame.clone()) }
         }

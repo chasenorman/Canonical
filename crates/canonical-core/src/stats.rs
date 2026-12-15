@@ -87,35 +87,6 @@ impl MetaInfo {
     }
 }
 
-/// Tracks various statistics of a metavariable.
-/// `lifetime` values accumulate from metavariable creation to deletion.
-/// `dfs` values accumulate over the DFS subtree rooted when the metavariable is next.
-/// `assignment` values accumulate over the DFS subtree after the metavariable is given an assignment.
-#[derive(Clone)]
-pub struct SearchInfo {
-    pub steps: u32
-}
-
-impl SearchInfo {
-    /// The `SearchInfo` of a new metavariable.
-    pub fn new_branch() -> Self {
-        SearchInfo { steps: 0 }
-    }
-
-    pub fn new_meta() -> Self {
-        SearchInfo { steps: 1 }
-    }
-
-    /// Add `info` into `self`.
-    pub(crate) fn add_branch(&mut self, info: &SearchInfo) {
-        self.steps += info.steps;
-    }
-
-    pub fn add_arg(&mut self, info: &SearchInfo) {
-        self.steps += info.steps;
-    }
-}
-
 /// Statistics for a metavariable bin. 
 #[derive(Clone, Debug)]
 pub struct MetaStats {
