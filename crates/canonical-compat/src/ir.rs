@@ -151,23 +151,22 @@ fn _get_rules(term: &Term, attribution: &mut Vec<String>, owned_linked: &mut Vec
     }
 }
 
-/// Create a `Decl` with the `preferred_name`, appending a suffix such that it is not contained in `es`.
-fn disambiguate_decl(preferred_name: &String, es: &ES) -> Decl {
-    let mut count = 0;
-    let mut name = preferred_name.clone();
-    while es.index_of( &name).is_some() {
-        count += 1;
-        name = preferred_name.clone() + &count.to_string();
-    }
-    Decl::new(name, Vec::new())
-}
-
-/// Construct a copy of `bindings` such that the names are not already in `es`.
+/// Construct a copy of `bindings` such that the names are distinct from each other and those in `es`.
 fn disambiguate(bindings: W<Bindings>, es: &ES) -> Bindings {
-    let params = bindings.borrow().params.iter().map(
-        |b| S::new(disambiguate_decl(&b.borrow().name, es))).collect();
-    let lets = bindings.borrow().lets.iter().map(
-        |b| S::new(disambiguate_decl(&b.borrow().name, es))).collect();
+    let mut taken: Vec<String> = Vec::new();
+    let mut fresh = |b: &S<Decl>| {
+        let preferred = &b.borrow().name;
+        let mut name = preferred.clone();
+        let mut count = 0;
+        while es.index_of(&name).is_some() || taken.contains(&name) {
+            count += 1;
+            name = preferred.clone() + &count.to_string();
+        }
+        taken.push(name.clone());
+        S::new(Decl::new(name, Vec::new()))
+    };
+    let params = bindings.borrow().params.iter().map(&mut fresh).collect();
+    let lets = bindings.borrow().lets.iter().map(&mut fresh).collect();
     Bindings { params, lets }
 }
 
