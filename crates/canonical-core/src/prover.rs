@@ -25,6 +25,8 @@ pub struct Frame {
     unknown: bool,
     /// The log entropy that stepping gains on every element tried so far.
     utility: f64,
+    /// The least product of branching factors over the assignments of a solution.
+    cost: f64,
     /// The solutions of the elements tried so far.
     solutions: Vec<Solution>,
 
@@ -80,7 +82,7 @@ pub struct Prover {
 impl Frame {
     fn new(component: Component, parent: Option<W<Frame>>) -> Self {
         let depth = parent.as_ref().map_or(0, |parent| parent.borrow().depth + 1);
-        Frame { total_weight: 0.0, component, fuel: 0.0, extra_entropy: 0.0, parent, depth, domain: Vec::new(), stats: SearchInfo::new_branch(), children: None, unknown: false, utility: f64::INFINITY, solutions: Vec::new() }
+        Frame { total_weight: 0.0, component, fuel: 0.0, extra_entropy: 0.0, parent, depth, domain: Vec::new(), stats: SearchInfo::new_branch(), children: None, unknown: false, utility: f64::INFINITY, cost: f64::INFINITY, solutions: Vec::new() }
     }
 
     pub fn initialize(&mut self, fuel: f64, extra_entropy: f64) {
@@ -131,7 +133,7 @@ impl Frame {
     /// Adds new statistics information to the original `bin` of this metavariable.
     pub fn log(&self) {
         META_CONTROL.with_data_mut(|map| 
-            map.entry(self.component.next.bin).or_insert_with(MetaStats::new).accumulate(&self.stats, self.unknown, self.domain.is_empty().then_some(0.75 * self.utility)));
+            map.entry(self.component.next.bin).or_insert_with(MetaStats::new).accumulate(self.domain.is_empty().then_some(0.75 * self.utility)));
     }
 
     /// Lowers `utility` to that of the element assigned: its change of entropy to `entropy`
@@ -290,8 +292,13 @@ impl Prover {
         let frame = parent.borrow_mut();
         if let Some(children) = &frame.children {
             let mut solutions = Vec::new();
+            // The cost of the cheapest solution of every child.
+            let mut cost = 1.0;
             for child in children {
                 self.backtrack(child.downgrade());
+                cost *= child.borrow().cost;
+                META_CONTROL.with_data_mut(|map| map.entry(child.borrow().component.next.bin)
+                    .or_insert_with(MetaStats::new).retire(child.borrow().cost));
                 solutions.push(child.downgrade().borrow_mut().solutions.drain(..).collect::<Vec<_>>());
                 child.downgrade().borrow_mut().component.next.meta.borrow_mut().stats
                     .add_branch(&child.downgrade().borrow().stats);
@@ -312,6 +319,7 @@ impl Prover {
             let (stats, assn, constraints) = frame.component.next.meta.borrow_mut().unassign();
             // The element is solved by any choice of a solution for each child.
             if solutions.iter().all(|solutions| !solutions.is_empty()) {
+                frame.cost = frame.cost.min(cost * frame.total_weight / info.weight);
                 frame.solutions.push(Solution { element: (assn, constraints, info), children: solutions });
             }
             frame.stats.add_branch(&stats);

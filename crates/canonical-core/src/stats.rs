@@ -78,75 +78,74 @@ impl MetaInfo {
 /// `assignment` values accumulate over the DFS subtree after the metavariable is given an assignment.
 #[derive(Clone)]
 pub struct SearchInfo {
-    pub steps: u32,
-    pub completed: bool
+    pub steps: u32
 }
 
 impl SearchInfo {
     /// The `SearchInfo` of a new metavariable.
     pub fn new_branch() -> Self {
-        SearchInfo { steps: 0, completed: false }
+        SearchInfo { steps: 0 }
     }
 
     pub fn new_meta() -> Self {
-        SearchInfo { steps: 1, completed: true }
+        SearchInfo { steps: 1 }
     }
 
     /// Add `info` into `self`.
     pub(crate) fn add_branch(&mut self, info: &SearchInfo) {
         self.steps += info.steps;
-        self.completed = self.completed || info.completed;
     }
 
     pub fn add_arg(&mut self, info: &SearchInfo) {
         self.steps += info.steps;
-        self.completed = self.completed && info.completed;
     }
 }
 
 /// Statistics for a metavariable bin. 
 #[derive(Clone, Debug)]
 pub struct MetaStats {
-    pub steps: f64,
-    pub completed_count: u32,
-
     pub attempts: u32,
-    pub failures: u32,
     /// The frames that tried every element, and the sum of the share of mass that each leaves.
     pub frames: u32,
-    pub utility: f64
+    pub utility: f64,
+    /// The frames dropped, those with a solution, and the sum of the log costs of these.
+    pub dropped: u32,
+    pub solved: u32,
+    pub cost: f64
 }
 
 impl MetaStats {
     /// `MetaStats` with no information. 
     pub fn new() -> Self {
-        MetaStats { steps: 0.0, attempts: 0, failures: 0, frames: 0, utility: 0.0, completed_count: 0 }
+        MetaStats { attempts: 0, frames: 0, utility: 0.0, dropped: 0, solved: 0, cost: 0.0 }
     }
 
-    /// Add the metavariable lifetime `info` to the statistics.
-    pub fn accumulate(&mut self, info: &SearchInfo, unknown: bool, utility: Option<f64>) {
+    /// Add a frame that stepped its last element.
+    pub fn accumulate(&mut self, utility: Option<f64>) {
         self.attempts += 1;
-        self.steps += info.steps as f64;
-        if info.completed {
-            self.completed_count += 1;
-        }
-        if !unknown {
-            self.failures += 1;
-        }
         if let Some(utility) = utility {
             self.frames += 1;
             self.utility += (-utility).exp();
         }
     }
+
+    /// Add a frame as it is dropped, with the `cost` of its cheapest solution.
+    pub fn retire(&mut self, cost: f64) {
+        self.dropped += 1;
+        if cost.is_finite() {
+            self.solved += 1;
+            self.cost += cost.ln();
+        }
+    }
     
     /// Add `stats` into `self`.
     pub fn add(&mut self, stats: MetaStats) {
-        self.steps += stats.steps;
         self.attempts += stats.attempts;
-        self.failures += stats.failures;
         self.frames += stats.frames;
         self.utility += stats.utility;
-        self.completed_count += stats.completed_count;
+        self.dropped += stats.dropped;
+        self.solved += stats.solved;
+        self.cost += stats.cost;
     }
 }
 

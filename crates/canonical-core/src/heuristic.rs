@@ -31,19 +31,18 @@ impl MetaInfo {
         -div(self.current_stats.utility, self.current_stats.frames as f64, 0.1, 10.0).ln()
     }
 
-    /// The entropy of an unassigned metavariable.
+    /// The entropy of an unassigned metavariable: the fuel that a solution of its frame costs,
+    /// over the share of its frames that have one.
     pub fn difficulty(&self) -> f64 {
         if self.has_rigid_equation { return 1.0 }
-        
-        // stats consists of only non-rigid while search_stats contains both.
-        let prob_non_rigid = div(self.current_stats.attempts as f64, self.future_stats.attempts as f64, 1.0, 100.0);
-        let steps_per_completion = div(self.current_stats.steps as f64, self.current_stats.completed_count as f64, 10.0, 100.0);
+        let stats = &self.current_stats;
+        // `current_stats` is of the non-rigid bin alone, `future_stats` of both.
+        let prob_non_rigid = div(stats.attempts as f64, self.future_stats.attempts as f64, 1.0, 100.0);
+        let cost = div(stats.cost, stats.solved as f64, 10f64.ln(), 100.0).exp();
+        let solved = div(stats.solved as f64, stats.dropped as f64, 1.0, 100.0).max(1e-3);
 
-        let resolved_rate = div(self.current_stats.failures as f64, self.current_stats.attempts as f64, 1.0, 100.0);
-        let intractability = 1.0 / resolved_rate.max(1e-3);
-
-        // We take the weighted average of 1 and the average number of steps per completion,
+        // We take the weighted average of 1 and the cost of a solution,
         // weighted by the probability that this metavariable obtains a rigid equation.
-        ((1.0 - prob_non_rigid) + prob_non_rigid*steps_per_completion*intractability).clamp(1.0, 1000.0)
+        ((1.0 - prob_non_rigid) + prob_non_rigid * cost / solved).clamp(1.0, 1000.0)
     }
 }
