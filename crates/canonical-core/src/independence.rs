@@ -41,10 +41,6 @@ fn involved_inverse(unassigned: &[W<Meta>]) -> HashMap<usize, Vec<usize>> {
     result
 }
 
-fn entropy(infos: &[MetaInfo]) -> f64 {
-    infos.iter().map(|info| info.difficulty()).product()
-}
-
 pub fn independent(mvar: &W<Meta>) -> bool {
     mvar.borrow().dependence == 0 && mvar.borrow().parent.as_ref().is_none_or(independent)
 }
@@ -59,7 +55,7 @@ fn select_next(component: &[W<Meta>], infos: &[MetaInfo]) -> usize {
 
     let mut best = eligible.pop().expect("No eligible mvars!");
     for i in eligible.into_iter() {
-        if infos[i].utility() > infos[best].utility() {
+        if infos[i].priority() > infos[best].priority() {
             best = i;
         }
     }
@@ -68,8 +64,13 @@ fn select_next(component: &[W<Meta>], infos: &[MetaInfo]) -> usize {
 
 
 fn to_component(component: &Vec<W<Meta>>) -> Component {
-    let mut infos: Vec<MetaInfo> = component.iter().map(|x| MetaInfo::new(x.clone())).collect();
-    let meta_entropy = entropy(&infos);
+    let mut infos = Vec::with_capacity(component.len());
+    let mut meta_entropy = 1.0;
+    for mvar in component {
+        let info = MetaInfo::new(mvar.clone());
+        meta_entropy *= info.difficulty();
+        infos.push(info);
+    }
     let next = infos.swap_remove(select_next(&component, &infos));
     Component { next, unassigned: component.clone(), meta_entropy }
 }

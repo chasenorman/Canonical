@@ -11,9 +11,10 @@ This respository contains the Rust source code for Canonical. A pre-built versio
 - `canonical-compat` — The compatiblity layer for Canonical, defining the intermediate representation (IR) of the input format.
 - `canonical-core`
     - `core.rs` — The type theory of Canonical, with terms, types, metavariables, and explicit substitutions.
-    - `heuristic.rs` — Functions for calculating the entropy metric and metavariable refinement ordering.
     - `prover.rs` — Parallelized iterative-deepening DFS.
-    - `search.rs` — Utilities for computing entropy, selecting the next metavariable, and testing assignments.
+    - `stats.rs` — Search statistics, used for heuristics.
+    - `independence.rs` — Tracks dependencies between metavariables, to split a problem into independent components.
+    - `ai.rs` — Transformer model for search heuristics.
 - `canonical-lean` — Bindings for interfacing with the Lean FFI.
 
 ## Build Lean dynlib

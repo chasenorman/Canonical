@@ -1,6 +1,6 @@
 use crate::core::*;
 use crate::memory::*;
-use std::sync::{Arc, atomic::{AtomicU32, Ordering}};
+use std::sync::{Arc, atomic::Ordering};
 use arc_swap::ArcSwap;
 use rustc_hash::FxHashMap as HashMap;
 use once_cell::sync::Lazy;
@@ -8,9 +8,6 @@ use crate::prover::NUM_JOBS;
 use crate::independence::independent;
 use thread_local_collect::tlm::probed::{Control, Holder};
 use std::thread::ThreadId;
-
-/// Tracks the number of DFS node visits performed, for debugging.
-pub static STEP_COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// Global map from metavariable bucket to `MetaStats`. 
 pub static META_MAP: Lazy<ArcSwap<HashMap<usize, MetaStats>>> = Lazy::new(|| ArcSwap::from_pointee(HashMap::default()));
@@ -71,8 +68,8 @@ impl MetaInfo {
     }
 
     /// The negative log of the average share of mass that a frame of this goal leaves.
-    pub fn utility(&self) -> f64 {
-        -div(self.current_stats.utility, self.current_stats.frames as f64, 0.1, 10.0).ln()
+    pub fn priority(&self) -> f64 {
+        -div(self.current_stats.entropy_gain, self.current_stats.frames as f64, 0.1, 10.0).ln()
     }
 
     /// The entropy of an unassigned metavariable: the fuel that a solution of its frame costs,
@@ -92,7 +89,7 @@ impl MetaInfo {
 pub struct MetaStats {
     /// The frames that tried every element, and the sum of the share of mass that each leaves.
     pub frames: u32,
-    pub utility: f64,
+    pub entropy_gain: f64,
     /// The frames dropped, those with a solution, and the sum of the log costs of these.
     pub dropped: u32,
     pub solved: u32,
@@ -102,13 +99,13 @@ pub struct MetaStats {
 impl MetaStats {
     /// `MetaStats` with no information. 
     pub fn new() -> Self {
-        MetaStats { frames: 0, utility: 0.0, dropped: 0, solved: 0, cost: 0.0 }
+        MetaStats { frames: 0, entropy_gain: 0.0, dropped: 0, solved: 0, cost: 0.0 }
     }
 
     /// Add a frame that tried every element, with its `utility`.
     pub fn accumulate(&mut self, utility: f64) {
         self.frames += 1;
-        self.utility += (-utility).exp();
+        self.entropy_gain += (-utility).exp();
     }
 
     /// Add a frame as it is dropped, with the `cost` of its cheapest solution.
@@ -123,7 +120,7 @@ impl MetaStats {
     /// Add `stats` into `self`.
     pub fn add(&mut self, stats: MetaStats) {
         self.frames += stats.frames;
-        self.utility += stats.utility;
+        self.entropy_gain += stats.entropy_gain;
         self.dropped += stats.dropped;
         self.solved += stats.solved;
         self.cost += stats.cost;
@@ -133,7 +130,6 @@ impl MetaStats {
 /// Reset all statistics information.
 pub fn reset() {
     // If we are not careful to only keep one instance of Canonical running, the following line may hang.
-    STEP_COUNT.store(0, Ordering::Release);
     META_CONTROL.take_tls();
     META_CONTROL.take_acc(HashMap::default());
     META_MAP.store(Arc::new(HashMap::default()));

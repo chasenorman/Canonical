@@ -7,8 +7,7 @@ use axum::{
 };
 use canonical_core::core::*;
 use canonical_core::memory::*;
-use canonical_core::prover::{Frame, Prover};
-use canonical_core::search::*;
+use canonical_core::prover::{Frame, Prover, Run};
 use canonical_core::stats::MetaInfo;
 use serde::Deserialize;
 use serde_json::json;

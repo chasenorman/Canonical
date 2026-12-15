@@ -1,12 +1,10 @@
-use crate::search::*;
 use crate::core::*;
 use crate::memory::*;
 use crate::stats::*;
 use rayon::prelude::*;
-use std::sync::atomic::{Ordering, AtomicUsize};
+use std::sync::atomic::{Ordering, AtomicBool, AtomicUsize};
 use std::sync::Arc;
 use std::ops::ControlFlow;
-// use std::time::{Duration, Instant};
 use crate::independence::{split, Component};
 
 /// The number of Rayon jobs yet to be completed.
@@ -15,37 +13,26 @@ pub static NUM_JOBS: AtomicUsize = AtomicUsize::new(0);
 pub struct Frame {
     domain: Vec<Assignment>,
     total_weight: f64,
-    /// The steps taken by the elements tried so far.
     pub steps: u32,
     pub component: Component,
     fuel: f64,
     extra_entropy: f64,
     parent: Option<W<Frame>>,
-    /// The number of frames above this one.
     depth: usize,
     unknown: bool,
-    /// The log entropy that stepping gains on every element tried so far.
-    utility: f64,
-    /// The least product of branching factors over the assignments of a solution.
-    cost: f64,
-    /// The solutions of the elements tried so far.
+    entropy_gain: f64,
+    solution_entropy: f64,
     solutions: Vec<Solution>,
-
-    /// The owned children frames. This is `None` if the current frame is
-    /// unassigned.
     pub children: Option<Vec<S<Frame>>>
 }
 
-/// The solutions of one element of a frame: any choice of a solution for each child.
 pub struct Solution {
-    /// The metavariable that the element is assigned to.
     meta: W<Meta>,
     assignment: Assignment,
     children: Vec<Vec<Solution>>
 }
 
 impl Solution {
-    /// The number of terms: a choice among the solutions of each child.
     fn terms(&self) -> usize {
         let mut terms = 1;
         for solutions in &self.children {
@@ -57,26 +44,27 @@ impl Solution {
     }
 }
 
-/// How a search under `search_root` ended.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Outcome {
-    /// No leaf remains: every frame is assigned, or exhausted with solutions.
-    Solved,
-    /// Every element was tried: `unknown` tells whether fuel cut any off.
-    Exhausted,
-    /// `run` was cleared: `search_root` is left unassigned.
-    Interrupted
+pub struct Run {
+    pub flag: AtomicBool,
+    pub parent: Option<Arc<Run>>
+}
+
+impl Run {
+    pub fn new(parent: Option<Arc<Run>>) -> Arc<Run> {
+        Arc::new(Run { flag: AtomicBool::new(true), parent })
+    }
+
+    pub fn get(&self) -> bool {
+        self.flag.load(Ordering::Relaxed) && self.parent.as_ref().is_none_or(|run| run.get())
+    }
 }
 
 pub struct Prover {
     pub meta: S<Meta>,
-    /// The root of the frame tree.
     root: S<Frame>,
-    /// The frame whose subtree is searched: `leaves` holds the unassigned frames under it.
     pub search_root: W<Frame>,
     pub run: Arc<Run>,
     pub leaves: Vec<W<Frame>>,
-    /// The assigned frames under `search_root` without children.
     pub completed: Vec<W<Frame>>,
     decl: W<Decl>,
     _owned_linked: Vec<S<Linked>>
@@ -85,7 +73,7 @@ pub struct Prover {
 impl Frame {
     fn new(component: Component, parent: Option<W<Frame>>) -> Self {
         let depth = parent.as_ref().map_or(0, |parent| parent.borrow().depth + 1);
-        Frame { total_weight: 0.0, component, fuel: 0.0, extra_entropy: 0.0, parent, depth, domain: Vec::new(), steps: 0, children: None, unknown: false, utility: f64::INFINITY, cost: f64::INFINITY, solutions: Vec::new() }
+        Frame { total_weight: 0.0, component, fuel: 0.0, extra_entropy: 0.0, parent, depth, domain: Vec::new(), steps: 0, children: None, unknown: false, entropy_gain: f64::INFINITY, solution_entropy: f64::INFINITY, solutions: Vec::new() }
     }
 
     pub fn initialize(&mut self, fuel: f64, extra_entropy: f64) {
@@ -109,14 +97,13 @@ impl Frame {
         self.domain = domain;
     }
 
-    /// Construct the element of the domain with this `head`.
+    /// Construct the assignment with this `head`.
     fn element(&self, head: DeBruijnIndex) -> Assignment {
         let meta = self.component.next.meta.clone();
         let linked = meta.borrow().gamma.sub_es(head.0).linked.unwrap();
         test(head, linked, meta).unwrap().unwrap()
     }
 
-    /// The number of terms found: those of `solutions`, and those of the element assigned.
     fn terms(&self) -> usize {
         let mut terms = 0;
         for solution in &self.solutions { terms += solution.terms() }
@@ -132,23 +119,25 @@ impl Frame {
         return self.fuel < self.component.meta_entropy + self.extra_entropy;
     }
 
-    /// Adds the utility of a frame that tried every element to the original `bin` of its metavariable.
-    pub fn log(&self) {
+    fn log(&self) {
         if self.domain.is_empty() {
             META_CONTROL.with_data_mut(|map|
-                map.entry(self.component.next.bin).or_insert_with(MetaStats::new).accumulate(0.75 * self.utility));
+                map.entry(self.component.next.bin).or_insert_with(MetaStats::new).accumulate(0.75 * self.entropy_gain));
         }
     }
 
-    /// Lowers `utility` to that of the element assigned: its change of entropy to `entropy`
-    /// and the utility of its best argument to step.
     fn weigh(&mut self, entropy: f64) {
-        // An element with no components leaves an entropy of 1.
         let gain = (entropy.max(1.0) / self.component.meta_entropy).ln();
         let args = &self.component.next.meta.borrow().assignment.as_ref().unwrap().args;
-        let best = args.iter().map(|arg| MetaInfo::new(arg.downgrade()).utility()).reduce(f64::max);
-        self.utility = self.utility.min(gain + best.unwrap_or(0.0));
+        let best = args.iter().map(|arg| MetaInfo::new(arg.downgrade()).priority()).reduce(f64::max);
+        self.entropy_gain = self.entropy_gain.min(gain + best.unwrap_or(0.0));
     }
+}
+
+pub enum Outcome {
+    Solved,
+    Exhausted,
+    Interrupted
 }
 
 impl Prover {
@@ -202,12 +191,10 @@ impl Prover {
         return children;
     }
 
-    /// Gets the current (partial) term of the prover.
     pub fn get_term(&self) -> Term {
         Term { base: self.meta.downgrade(), es: self.meta.borrow().gamma.clone() }
     }
 
-    /// Begin a round of iterative deepening: `search_root` is the only leaf, with `fuel`.
     fn round(&mut self, fuel: f64, verbose: bool) {
         if verbose { println!("entropy (log): {}", (fuel as f32).ln_1p()); }
         let mut root = self.search_root.clone();
@@ -218,8 +205,6 @@ impl Prover {
         root.borrow_mut().compute_domain();
     }
 
-    /// Search under `search_root` by iterative deepening for solutions with `count` terms.
-    /// `search_root` is left unassigned and off `leaves`: `restore` assigns the terms.
     pub fn prove(&mut self, count: usize, verbose: bool) -> Vec<Solution> {
         reset();
         self.run.flag.store(true, Ordering::Relaxed);
@@ -255,8 +240,6 @@ impl Prover {
         solutions
     }
 
-    /// Assign each term of `solutions`, one list for each of the unassigned `frames`,
-    /// until `done` breaks on one: that term stays assigned. Otherwise both are as they were.
     pub fn restore(&mut self, frames: &mut Vec<W<Frame>>, solutions: &mut Vec<Vec<Solution>>, done: &mut dyn FnMut(&mut Prover) -> ControlFlow<()>) -> ControlFlow<()> {
         let (Some(mut frame), Some(first)) = (frames.pop(), solutions.pop()) else { return done(self) };
         let rest = frames.len();
@@ -294,9 +277,9 @@ impl Prover {
             let mut cost = 1.0;
             for child in children {
                 self.backtrack(child.downgrade());
-                cost *= child.borrow().cost;
+                cost *= child.borrow().solution_entropy;
                 META_CONTROL.with_data_mut(|map| map.entry(child.borrow().component.next.bin)
-                    .or_insert_with(MetaStats::new).retire(child.borrow().cost));
+                    .or_insert_with(MetaStats::new).retire(child.borrow().solution_entropy));
                 solutions.push(child.downgrade().borrow_mut().solutions.drain(..).collect::<Vec<_>>());
                 frame.steps += child.borrow().steps;
 
@@ -315,7 +298,7 @@ impl Prover {
             let assignment = frame.component.next.meta.borrow_mut().unassign();
             // The element is solved by any choice of a solution for each child.
             if solutions.iter().all(|solutions| !solutions.is_empty()) {
-                frame.cost = frame.cost.min(cost * frame.total_weight / assignment.weight);
+                frame.solution_entropy = frame.solution_entropy.min(cost * frame.total_weight / assignment.weight);
                 frame.solutions.push(Solution { meta: frame.component.next.meta.clone(), assignment, children: solutions });
             }
             frame.steps += 1;
@@ -325,15 +308,12 @@ impl Prover {
         }
     }
 
-    /// Fork the rest of `frame`'s domain if it has a factor of 1e6 in fuel to spare,
-    /// or once the elements tried so far have taken many steps.
     fn parallelize(&self, frame: &Frame, max_depth: usize) -> bool {
         let jobs = NUM_JOBS.load(Ordering::Relaxed);
         let rich = frame.depth + 4 < max_depth && frame.fuel > 1e6 * (frame.component.meta_entropy + frame.extra_entropy);
         jobs < 100 && frame.domain.len() > 2 && (rich || frame.steps as usize > 100 * (jobs + 1))
     }
 
-    /// Assign an element, or record it as cut off if a child component exceeds its fuel.
     fn try_assign(&mut self, mut frame: W<Frame>, assn: Assignment) -> Option<Vec<S<Frame>>> {
         let children = self.assign(frame.clone(), assn);
         if children.iter().any(|x| x.borrow().prune()) {
@@ -345,8 +325,6 @@ impl Prover {
         Some(children)
     }
 
-    /// Search each element of `frame`'s domain in its own prover, and join the first solution.
-    /// Unsolved, `frame` goes back on `leaves` with the elements of interrupted provers.
     fn parallel_step(&mut self, mut frame: W<Frame>, max_depth: usize) {
         // The first prover to solve clears `run`, which stops the others.
         let run = Run::new(Some(self.run.clone()));
@@ -370,8 +348,10 @@ impl Prover {
         NUM_JOBS.fetch_add(provers.len(), Ordering::Relaxed);
         let outcomes: Vec<Outcome> = provers.par_iter_mut().map(|prover| {
             let mut outcome = prover.dfs(max_depth);
-            // A prover that solves after the first was interrupted like the rest.
-            if outcome == Outcome::Solved && !run.flag.swap(false, Ordering::Relaxed) { outcome = Outcome::Interrupted }
+            // A prover that solves after the first is considered interrupted.
+            if matches!(outcome, Outcome::Solved) && !run.flag.swap(false, Ordering::Relaxed) { 
+                outcome = Outcome::Interrupted 
+            }
             NUM_JOBS.fetch_sub(1, Ordering::Relaxed);
             outcome
         }).collect();
@@ -388,7 +368,6 @@ impl Prover {
         if frame.borrow().children.is_none() { self.leaves.push(frame) }
     }
 
-    /// Try the next element of `frame`, which is off `leaves`. False once it is exhausted.
     fn step(&mut self, mut frame: W<Frame>, max_depth: usize) -> bool {
         if frame.borrow().depth >= max_depth { frame.borrow_mut().unknown = true; return false }
         if self.parallelize(frame.borrow(), max_depth) { self.parallel_step(frame, max_depth); return true }
@@ -406,9 +385,6 @@ impl Prover {
         true
     }
 
-
-    /// Select the component closest to failure: the one whose entropy is the largest share
-    /// of the fuel it has once its siblings are paid.
     fn select_leaf(&self) -> Option<usize> {
         for (i, frame) in self.leaves.iter().enumerate() {
             if frame.borrow().component.next.has_rigid_equation { return Some(i); }
@@ -427,10 +403,8 @@ impl Prover {
         best
     }
 
-    /// Search under `search_root`.
     fn dfs(&mut self, max_depth: usize) -> Outcome {
         while self.run.get() {
-            STEP_COUNT.fetch_add(1, Ordering::Relaxed);
             let Some(index) = self.select_leaf() else { return Outcome::Solved };
 
             let frame = self.leaves.swap_remove(index);
@@ -439,7 +413,6 @@ impl Prover {
                 frame.borrow().log();
                 let mut parent = frame.borrow().parent.clone().unwrap();
                 parent.borrow_mut().unknown |= frame.borrow().unknown;
-                // The parent's element is done once a child has no solution, or every child is exhausted.
                 if frame.borrow().solutions.is_empty() || parent.borrow().children.as_ref().unwrap().iter()
                     .all(|child| child.borrow().children.is_none() && child.borrow().domain.is_empty()) {
                     self.backtrack(parent);
@@ -450,9 +423,6 @@ impl Prover {
         Outcome::Interrupted
     }
 
-    /// Rebuild the subtree of `orig_frame` on `new_frame`. `search_root` is the original
-    /// frame whose copy becomes `self.search_root`, or `None` once inside it: only the
-    /// leaves inside join `self.leaves`.
     fn replay(&mut self, mut new_frame: W<Frame>, orig_frame: W<Frame>, mut search_root: Option<&W<Frame>>) {
         if search_root == Some(&orig_frame) {
             self.search_root = new_frame.clone();
@@ -475,9 +445,8 @@ impl Prover {
             return
         };
 
-        // Reconstruct the element this frame assigned, on the fresh metavariable.
         let assn = new_frame.borrow().element(orig_meta.borrow().assignment.as_ref().unwrap().head);
-        // Under the search root, so are the elements left in its domain, while it is unassigned.
+        
         if search_root.is_none() {
             for assignment in &orig_frame.borrow().domain {
                 let element = new_frame.borrow().element(assignment.head);
@@ -492,7 +461,7 @@ impl Prover {
             new_frame.borrow_mut().unknown |= orig_frame.borrow().unknown;
             for i in 0..children.len() {
                 children[i].downgrade().borrow_mut().steps = orig_children[i].borrow().steps;
-                children[i].downgrade().borrow_mut().utility = orig_children[i].borrow().utility;
+                children[i].downgrade().borrow_mut().entropy_gain = orig_children[i].borrow().entropy_gain;
             }
             if children.is_empty() { self.completed.push(new_frame.clone()) }
         }

@@ -1,7 +1,6 @@
 use canonical_core::core::*;
 use canonical_core::memory::{S, W};
 use canonical_core::ai::Tokenization;
-use canonical_core::search::test;
 use canonical_core::prover::Prover;
 use canonical_core::compiler::compile;
 use std::fmt;
