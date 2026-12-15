@@ -165,10 +165,10 @@ fn refine(prover: &mut Prover, meta: W<Meta>, head: DeBruijnIndex) -> Option<W<F
     let i = leaf(prover, &meta)?;
     let mut frame = prover.leaves[i].clone();
     let linked = meta.borrow().gamma.sub_es(head.0).linked.unwrap();
-    let (assn, constraints, info) = test(head, linked, meta.clone())??;
+    let (assn, constraints) = test(head, linked, meta.clone())??;
     frame.borrow_mut().component.next = MetaInfo::new(meta);
     frame.borrow_mut().initialize(1e4, 0.0);
-    let mut children = prover.assign(frame.clone(), assn, constraints, &info);
+    let mut children = prover.assign(frame.clone(), assn, constraints);
     prover.leaves.swap_remove(i);
     for child in children.iter_mut() {
         child.borrow_mut().compute_domain();

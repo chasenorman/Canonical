@@ -91,6 +91,9 @@ pub struct Assignment {
     /// `decl` (redundantly) contains the `Decl` of the `head` symbol in the context Gamma
     pub decl: W<Decl>,
 
+    /// The model's weight of `decl` for the goal: its share of the frame's fuel.
+    pub weight: f64,
+
     /// `changes` and `_owned_linked` allow us to return to the previous state during backtracking.
     pub changes: Vec<W<Meta>>,
     pub _owned_linked: Vec<S<Linked>>, // never accessed, only used for ownership.
@@ -118,8 +121,6 @@ pub struct Meta {
 
     pub _owned_bindings: Option<S<Bindings>>, // exclusively for ownership purposes.
 
-    pub had_rigid_equation: bool,
-    pub branching: f64,
     pub parent: Option<W<Meta>>,
 
     pub gamma_involved: Vec<W<Meta>>,
@@ -137,8 +138,6 @@ impl Meta {
             bindings: typ.0.borrow().typ.as_ref().unwrap().borrow().bindings.clone(),
             from_original_problem: false,
             _owned_bindings: None,
-            had_rigid_equation: false,
-            branching: 1.0,
             parent: None,
             typ: Some(typ),
             gamma_involved: Vec::new(),
@@ -774,8 +773,6 @@ impl Meta {
                 bindings: self.bindings.borrow()[Index::Param(i)].borrow().typ.as_ref().unwrap().borrow().bindings.clone(),
                 from_original_problem: false,
                 _owned_bindings: None,
-                had_rigid_equation: false,
-                branching: 1.0,
                 parent: parent.clone(),
                 gamma_involved: Vec::new(),
                 typ_involved: Vec::new(),

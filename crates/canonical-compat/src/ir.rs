@@ -281,7 +281,7 @@ impl IRSpine {
         }
  
         (Meta {
-            assignment: Some(Assignment { head, args, decl, changes: Vec::new(), _owned_linked: owned_linked, var_type: None,
+            assignment: Some(Assignment { head, args, decl, weight: 1.0, changes: Vec::new(), _owned_linked: owned_linked, var_type: None,
                 typing_involved: Vec::new(), equations_involved: Vec::new() }),
             typ: None,
             gamma: es,
@@ -289,8 +289,6 @@ impl IRSpine {
             bindings: bindings.downgrade(),
             from_original_problem: true,
             _owned_bindings: Some(bindings),
-            had_rigid_equation: false,
-            branching: 1.0,
             parent: None,
             gamma_involved: Vec::new(),
             typ_involved: Vec::new(),

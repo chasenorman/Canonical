@@ -130,28 +130,6 @@ impl MetaStats {
     }
 }
 
-/// The information that may be used to determine the entropy of an assignment. 
-pub struct AssignmentInfo {
-    pub meta: W<Meta>,
-    pub constraints_generated: usize,
-    pub had_rigid_equation: bool,
-    /// The model's weight of the assigned premise for the goal: its share of the frame's fuel.
-    pub weight: f64
-}
-
-impl AssignmentInfo {
-    /// Collect the information of an assignment. 
-    pub fn new(meta: W<Meta>) -> Self {
-        let constraints_generated = meta.borrow().assignment.as_ref().unwrap().changes.len();
-        let had_rigid_equation = meta.borrow().had_rigid_equation;
-        let goal = meta.borrow().typ.as_ref().unwrap().0.clone();
-        let premise = meta.borrow().assignment.as_ref().unwrap().decl.clone();
-        let weight = weight(&goal, &premise);
-
-        AssignmentInfo { meta, constraints_generated, had_rigid_equation, weight }
-    }
-}
-
 /// Reset all statistics information.
 pub fn reset() {
     // If we are not careful to only keep one instance of Canonical running, the following line may hang.

@@ -26,7 +26,7 @@ impl Run {
 pub static EXPERIMENT: AtomicBool = AtomicBool::new(false);
 
 /// Construct and test the `Assignment` from refining `meta` with `head`.
-pub fn test(head: DeBruijnIndex, curr: W<Linked>, mut meta: W<Meta>) -> Option<Option<(Assignment, Vec<Box<dyn Constraint>>, AssignmentInfo)>> {
+pub fn test(head: DeBruijnIndex, curr: W<Linked>, mut meta: W<Meta>) -> Option<Option<(Assignment, Vec<Box<dyn Constraint>>)>> {
     let Some(context) = curr.borrow().node.entry.context.as_ref() else { return None };
     let Some(tb) = context.0.borrow().typ.as_ref().unwrap().borrow().bindings.borrow()[head.1].borrow().typ.as_ref() else { return None };
     let args: Vec<S<Meta>> = tb.borrow().args_metas(Some(meta.clone()));
@@ -34,8 +34,9 @@ pub fn test(head: DeBruijnIndex, curr: W<Linked>, mut meta: W<Meta>) -> Option<O
     let mut _owned_linked = Vec::new();
     let var_type = context.get(head.1, Entry::subst(Subst(WVec::new(&args), gamma.clone())), &mut _owned_linked);
 
+    let weight = weight(&meta.borrow().typ.as_ref().unwrap().0, &var_type.0);
     meta.borrow_mut().assignment = Some(Assignment {
-        head, args, decl: var_type.0.clone(), changes: Vec::new(), _owned_linked,
+        head, args, decl: var_type.0.clone(), weight, changes: Vec::new(), _owned_linked,
         var_type: Some(var_type.clone()),
         typing_involved: Vec::new(),
         equations_involved: Vec::new()
@@ -47,7 +48,6 @@ pub fn test(head: DeBruijnIndex, curr: W<Linked>, mut meta: W<Meta>) -> Option<O
         return Some(None);
     };
     
-    let assignment_info = AssignmentInfo::new(meta.clone());
     let mut assignment = meta.borrow_mut().assignment.take().unwrap();
 
     // Calculate the `typ` and `gamma` of the new metavariables.
@@ -73,5 +73,5 @@ pub fn test(head: DeBruijnIndex, curr: W<Linked>, mut meta: W<Meta>) -> Option<O
 
         arg.typ = Some(typ);
     }
-    Some(Some((assignment, constraints, assignment_info)))
+    Some(Some((assignment, constraints)))
 }
