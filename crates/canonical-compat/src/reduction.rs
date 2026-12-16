@@ -13,7 +13,7 @@ impl IRExpr {
     pub fn free_variables(&self, es: &ES, result: &mut HashSet<String>) {
         let mut owned_linked = Vec::new();
         // This function just returns strings, so the bindings don't need to be saved.
-        let (es, bindings) = self.add_local(es, &mut owned_linked, &Vec::new());
+        let (es, bindings) = self.add_local(es, &mut owned_linked, &Vec::new(), None);
         self.spine.free_variables(&es, result);
         drop(bindings);
     }
@@ -41,7 +41,7 @@ fn head_count(i: usize, builds: &Vec<(&mut Build, &IRSpine, ES, Vec<Position>)>)
             &format!("Not fully applied: {term}")
         );
         // This function just returns (u32, u32), so the bindings don't need to be saved.
-        let (es, bindings) = arg.add_local(&es, &mut owned_linked, &Vec::new());
+        let (es, bindings) = arg.add_local(&es, &mut owned_linked, &Vec::new(), None);
         if let Some((_, decl)) = es.index_of(&arg.spine.head) {
             if !seen.contains(&decl) {
                 distinct += 1;
@@ -82,7 +82,7 @@ fn get_bindings(build: &mut Build, term: &IRSpine, es: ES, position: &[Position]
 
     for (i, arg) in term.args.iter().enumerate() {
         let mut owned_linked = Vec::new();
-        let (es, _bindings) = arg.add_local(&es, &mut owned_linked, &Vec::new());
+        let (es, _bindings) = arg.add_local(&es, &mut owned_linked, &Vec::new(), None);
         if es.index_of(&arg.spine.head).is_none() && build.arguments.contains(&arg.spine.head) {
             build.arguments.remove(&arg.spine.head);
             let position = extend(position, &[Position::Arg(i)]);
@@ -134,7 +134,7 @@ fn _to_rules(state: Vec<(&mut Build, &IRSpine, ES, Vec<Position>)>, owned_linked
             let mut new_builds: Vec<(&mut Build, &IRSpine, ES, Vec<Position>)> = Vec::new();
             for (build, term, es, position) in builds.iter_mut() {
                 let child_position = extend(position, &[Position::Arg(i)]);
-                let (es, bindings) = term.args[i].add_local(&es, owned_linked, &child_position);
+                let (es, bindings) = term.args[i].add_local(&es, owned_linked, &child_position, None);
                 owned_bindings.push(bindings);
                 new_builds.push((build, &term.args[i].spine, es, child_position));
             }
@@ -186,7 +186,7 @@ pub fn to_rules(rules: &Vec<IREquation>, es: &ES, owned_linked: &mut Vec<S<Linke
         Rule {
             pattern: build.pattern,
             replacement: S::new(rule.rhs.to_body(rhs_es, S::new(Bindings { params: Vec::new(), lets: Vec::new() }), Vec::new(),
-                &extend(position, &[Position::Rule(j), Position::RHS]), tokens)),
+                &extend(position, &[Position::Rule(j), Position::RHS]), tokens).0), // TODO used
             attribution: rule.attribution.clone(),
             speculative: build.speculative
         }

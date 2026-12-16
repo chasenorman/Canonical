@@ -1,270 +1,476 @@
-use crate::search::*;
 use crate::core::*;
 use crate::memory::*;
 use crate::stats::*;
-use crate::heuristic;
 use rayon::prelude::*;
-use std::sync::atomic::{Ordering, AtomicUsize};
+use std::sync::atomic::{Ordering, AtomicBool, AtomicUsize};
 use std::sync::Arc;
-use rustc_hash::FxHashMap as HashMap;
+use std::ops::ControlFlow;
+use crate::independence::{split, Component};
 
 /// The number of Rayon jobs yet to be completed.
 pub static NUM_JOBS: AtomicUsize = AtomicUsize::new(0);
 
-/// A `Prover` has a metavariable for the main goal.
-pub struct Prover {
-    /// The root metavariable.
-    pub meta: S<Meta>,
-    /// In case we only want to solve a subtree of the root, this defines the root for `next`.
-    pub next_root: W<Meta>
+pub struct Frame {
+    domain: Vec<Assignment>,
+    total_weight: f64,
+    pub steps: u32,
+    pub component: Component,
+    fuel: f64,
+    extra_entropy: f64,
+    parent: Option<W<Frame>>,
+    depth: usize,
+    unknown: bool,
+    entropy_gain: f64,
+    solution_entropy: f64,
+    solutions: Vec<Solution>,
+    pub children: Option<Vec<S<Frame>>>
 }
 
-unsafe impl Send for Prover {}
-unsafe impl Send for W<Meta> {}
+pub struct Solution {
+    meta: W<Meta>,
+    assignment: Assignment,
+    children: Vec<Vec<Solution>>
+}
 
-impl Prover {
-    /// Creates a `Prover` solving for `decl`, whose type was translated under the empty ES.
-    /// The node binding the variables of the type is given `decl` as its typing context.
-    pub fn new(decl: W<Decl>) -> Self {
-        let typ = Type(decl.clone(), decl.borrow().typ.as_ref().unwrap().borrow().gamma.clone());
-        typ.1.linked.clone().unwrap().borrow_mut().node.entry.context = Some(typ.clone());
-        let meta = S::new(Meta::new(typ));
-        Prover { next_root: meta.downgrade(), meta }
+impl Solution {
+    fn terms(&self) -> usize {
+        let mut terms = 1;
+        for solutions in &self.children {
+            let mut choices = 0;
+            for solution in solutions { choices += solution.terms() }
+            terms *= choices;
+        }
+        terms
+    }
+}
+
+pub struct Run {
+    pub flag: AtomicBool,
+    pub parent: Option<Arc<Run>>
+}
+
+impl Run {
+    pub fn new(parent: Option<Arc<Run>>) -> Arc<Run> {
+        Arc::new(Run { flag: AtomicBool::new(true), parent })
     }
 
-    /// Gets the current (partial) term of the prover.
+    pub fn get(&self) -> bool {
+        self.flag.load(Ordering::Relaxed) && self.parent.as_ref().is_none_or(|run| run.get())
+    }
+}
+
+pub struct Prover {
+    pub meta: S<Meta>,
+    root: S<Frame>,
+    pub search_root: W<Frame>,
+    pub run: Arc<Run>,
+    pub leaves: Vec<W<Frame>>,
+    pub completed: Vec<W<Frame>>,
+    decl: W<Decl>,
+    _owned_linked: Vec<S<Linked>>
+}
+
+impl Frame {
+    fn new(component: Component, parent: Option<W<Frame>>) -> Self {
+        let depth = parent.as_ref().map_or(0, |parent| parent.borrow().depth + 1);
+        Frame { total_weight: 0.0, component, fuel: 0.0, extra_entropy: 0.0, parent, depth, domain: Vec::new(), steps: 0, children: None, unknown: false, entropy_gain: f64::INFINITY, solution_entropy: f64::INFINITY, solutions: Vec::new() }
+    }
+
+    pub fn initialize(&mut self, fuel: f64, extra_entropy: f64) {
+        self.fuel = fuel;
+        self.extra_entropy = extra_entropy;
+    }
+
+    pub fn compute_domain(&mut self) {
+        let mut domain = Vec::new();
+        let mut total_weight = 0.0;
+        for (db, linked) in self.component.next.meta.borrow().gamma.iter_unify(
+            self.component.next.meta.borrow().typ.as_ref().unwrap().0.clone()) {
+            let attempt = test(db, linked, self.component.next.meta.clone());
+            if let Some(Some(result)) = attempt {
+                total_weight += result.weight;
+                domain.push(result);
+            }
+        }
+        domain.reverse();
+        self.total_weight = total_weight;
+        self.domain = domain;
+    }
+
+    /// Construct the assignment with this `head`.
+    fn element(&self, head: DeBruijnIndex) -> Assignment {
+        let meta = self.component.next.meta.clone();
+        let linked = meta.borrow().gamma.sub_es(head.0).linked.unwrap();
+        test(head, linked, meta).unwrap().unwrap()
+    }
+
+    fn terms(&self) -> usize {
+        let mut terms = 0;
+        for solution in &self.solutions { terms += solution.terms() }
+        if let Some(children) = &self.children {
+            let mut assigned = 1;
+            for child in children { assigned *= child.borrow().terms() }
+            terms += assigned;
+        }
+        terms
+    }
+
+    fn prune(&self) -> bool {
+        return self.fuel < self.component.meta_entropy + self.extra_entropy;
+    }
+
+    fn log(&self) {
+        if self.domain.is_empty() {
+            META_CONTROL.with_data_mut(|map|
+                map.entry(self.component.next.bin).or_insert_with(MetaStats::new).accumulate(0.75 * self.entropy_gain));
+        }
+    }
+
+    fn weigh(&mut self, entropy: f64) {
+        let gain = (entropy.max(1.0) / self.component.meta_entropy).ln();
+        let args = &self.component.next.meta.borrow().assignment.as_ref().unwrap().args;
+        let best = args.iter().map(|arg| MetaInfo::new(arg.downgrade()).priority()).reduce(f64::max);
+        self.entropy_gain = self.entropy_gain.min(gain + best.unwrap_or(0.0));
+    }
+}
+
+pub enum Outcome {
+    Solved,
+    Exhausted,
+    Interrupted
+}
+
+impl Prover {
+    /// Creates a new Prover for the specified `Decl`.
+    pub fn new(decl: W<Decl>, run: Arc<Run>) -> Self {
+        let gamma = decl.borrow().typ.as_ref().unwrap().borrow().gamma.clone();
+        let entry = &gamma.linked.as_ref().unwrap().borrow().node.entry;
+        let node = Node {
+            entry: Entry { params_id: entry.params_id, lets_id: entry.lets_id, subst: None,
+                context: Some(Type(decl.clone(), gamma.clone()))},
+            bindings: gamma.linked.as_ref().unwrap().borrow().node.bindings.clone()
+        };
+        let mut owned_linked = Vec::new();
+        let es = ES::new().append(node, &mut owned_linked);
+        let ty = Type(decl.clone(), es);
+        let meta = S::new(Meta::new(ty));
+
+        let root = S::new(Frame::new(Component {
+            unassigned: vec![meta.downgrade()], next: MetaInfo::new(meta.downgrade()), meta_entropy: 0.0,
+        }, None));
+
+        Prover {
+            leaves: vec![root.downgrade()],
+            completed: Vec::new(),
+            search_root: root.downgrade(),
+            root, run,
+            meta, decl, _owned_linked: owned_linked
+        }
+    }
+
+    pub fn assign(&mut self, mut frame: W<Frame>, assn: Assignment) -> Vec<S<Frame>> {
+        let mut unassigned = frame.borrow().component.unassigned.clone();
+        unassigned.retain(|m| *m != frame.borrow().component.next.meta);
+        unassigned.extend(assn.args.iter().map(|x| x.downgrade()));
+        let fuel =  frame.borrow().fuel * (assn.weight / frame.borrow().total_weight);
+        let extra_entropy =  frame.borrow().extra_entropy;
+        frame.borrow_mut().component.next.meta.borrow_mut().assign(assn);
+
+        let components = split(&unassigned);
+        let sum: f64 = components.iter().map(|p| p.meta_entropy).sum();
+        frame.borrow_mut().weigh(sum);
+
+        let mut children = Vec::new();
+        for component in components {
+            let entropy = extra_entropy + sum - component.meta_entropy;
+            let mut child_frame = Frame::new(component, Some(frame.clone()));
+            child_frame.initialize(fuel, entropy);
+            let child = S::new(child_frame);
+            children.push(child);
+        }
+        return children;
+    }
+
     pub fn get_term(&self) -> Term {
         Term { base: self.meta.downgrade(), es: self.meta.borrow().gamma.clone() }
     }
 
-    /// Start proof search, with a callback for solutions.
-    pub fn prove<F>(&self, callback: &F, verbose: bool) -> (DFSResult, u32) where F: Fn(Term) + Send + Sync {
+    fn round(&mut self, fuel: f64, verbose: bool) {
+        if verbose { println!("entropy (log): {}", (fuel as f32).ln_1p()); }
+        let mut root = self.search_root.clone();
+        self.leaves = vec![root.clone()];
+        root.borrow_mut().unknown = false;
+        root.borrow_mut().solutions.clear();
+        root.borrow_mut().initialize(fuel, 0.0);
+        root.borrow_mut().compute_domain();
+    }
+
+    pub fn prove(&mut self, count: usize, verbose: bool) -> Vec<Solution> {
         reset();
-        let mut depth = 1e4;
-        let mut previous_steps = 0;
-        let mut acc = DFSResult { unknown_count: 0, steps: 0, entropy: 1.0, solution_count: 0, attempts: 0, branching: 0 };
-        
-        // Iterative deepening. 
-        while RUN.load(Ordering::Relaxed) {
-            let max_size = ((depth as f32).ln_1p()*4.0) as u32;
-            if verbose { println!("entropy (log): {}", (depth as f32).ln_1p()); }
-            let result = self.parallel_dfs(depth, max_size, callback);
-            if verbose { println!("ratio: {}", result.steps as f32 / previous_steps as f32); }
-            
-            previous_steps = result.steps;
-            depth *= 3.0;
-
-            // Update the global statistics maps.
-            META_MAP.store(Arc::new(META_CONTROL.probe_tls()));
-            ASSIGNMENT_MAP.store(Arc::new(ASSIGNMENT_CONTROL.probe_tls()));
-            
-            // If all branches were fully explored, we can terminate.
-            let fail = result.unknown_count == 0;
-            acc.add(result);
-            if fail { 
-                RUN.store(false, Ordering::Relaxed);
-                return (acc, previous_steps)
-            }
-        }
-        (acc, previous_steps)
-    }
-
-    /// Parallelized DFS, up to an entropy of `max_entropy` and term size of `max_size`. Solutions are passed to the `callback`.
-    pub fn parallel_dfs<F>(&self, max_entropy: f64, max_size: u32, callback: &F) -> DFSResult where F: Fn(Term) + Send + Sync {
-        guard_overflow();
-        if !RUN.load(Ordering::Relaxed) {
-            // The task has been cancelled. 
-            return DFSResult { unknown_count: 0, steps: 0, entropy: 1.0, solution_count: 0, attempts: 0, branching: 0 };
-        }
-        
-        let mut next_result = Meta::next(self.next_root.clone());
-        let exceeds = next_result.exceeds(max_entropy, max_size);
-        let Some(next) = next_result.next.as_mut() else {
-            // No metavariables left, send the solution to the callback.
-            callback(self.get_term());
-            return DFSResult { unknown_count: 0, steps: 0, entropy: 1.0, solution_count: 1, attempts: 0, branching: 0 };
-        };
-
-        if exceeds { 
-            // Partial terms exceeds the depth threshold, consider the branch result unknown. 
-            return DFSResult { unknown_count: 1, steps: 0, entropy: next_result.meta_entropy, solution_count: 0, attempts: 0, branching: 0 };
-        }
-
-        // Start an attempt for next.
-        next.meta.borrow_mut().has_rigid_equation = next.has_rigid_equation;
-        next.meta.borrow_mut().stats.dfs_fence();
-        next.meta.borrow_mut().stats_buffer.dfs_fence();
-        next.meta.borrow_mut().stats_buffer.lifetime_attempts += 1;
-
-        // STEP_COUNT.fetch_add(1, Ordering::Relaxed);
-        
-        let mut options = Vec::new();
-        let mut total_weight = 0.0;
-        let mut attempts = 0;
-        let goal = next.meta.borrow().typ.as_ref().unwrap().0.clone();
-        for (db, linked) in next.meta.borrow().gamma.iter_unify(goal.clone()) {
-            let attempt = test(db, linked, next.meta.clone());
-            if attempt.is_some() {
-                attempts += 1;
-            }
-            if let Some(Some((assignment, constraints, info))) = attempt {
-                let weight = heuristic::weight(&goal, &assignment.decl);
-                total_weight += weight;
-                options.push((assignment, constraints, info, weight));
-            }
-        }
-        let branching = options.len();
-        next.meta.borrow_mut().stats_buffer.dfs_steps = options.len() as f64;
-
-        let mut results = Vec::new();
-        let mut iter = options.into_iter();
-        let num_jobs = NUM_JOBS.load(Ordering::Relaxed);
-
-        if branching < 2 || next_result.tree_entropy > 1000.0 || num_jobs > 100 {
-            while let Some((assignment, constraints, info, weight)) = iter.next() {
-                let meta = next.meta.borrow_mut();
-
-                meta.assign(assignment, constraints);
-
-                // Start assignment statistics.
-                meta.stats.assignment_fence();
-                meta.stats_buffer.assignment_fence();
-
-                meta.branching = total_weight / weight;
-                let result = self.parallel_dfs(max_entropy, max_size, callback);
-                
-                // The steps spent on this metavariable 
-                for child in meta.assignment.as_ref().unwrap().args.iter() {
-                    meta.stats_buffer.dfs_steps += child.borrow().stats.lifetime_steps + child.borrow().stats_buffer.lifetime_steps;
+        self.run.flag.store(true, Ordering::Relaxed);
+        let mut fuel = 1e4;
+        let mut root = self.search_root.clone();
+        // The solutions of the previous round.
+        let mut solutions = Vec::new();
+        let mut terms = 0;
+        self.round(fuel, verbose);
+        loop {
+            match self.dfs(((fuel as f32).ln_1p()*4.0) as usize) {
+                // Too few terms: search the rest of a completed frame's domain.
+                Outcome::Solved if root.borrow().terms() < count => {
+                    let frame = self.completed.pop().unwrap();
+                    self.backtrack(frame);
                 }
+                // Cut off by fuel: begin the next round.
+                Outcome::Exhausted if root.borrow().unknown => {
+                    terms = root.borrow().terms();
+                    solutions = root.borrow_mut().solutions.drain(..).collect();
+                    fuel *= 3.0;
+                    META_MAP.store(Arc::new(META_CONTROL.probe_tls()));
+                    self.round(fuel, verbose);
+                }
+                // Enough terms, interrupted, or exhausted: there is no further term at any depth.
+                _ => break
+            }
+        }
+        // Record the solutions in place, and return those of the round with more terms.
+        self.backtrack(root.clone());
+        self.leaves.clear();
+        if root.borrow().terms() >= terms { solutions = root.borrow_mut().solutions.drain(..).collect() }
+        solutions
+    }
 
-                // End assignment statistics.
-                meta.stats.assignment_fence();
-                meta.stats_buffer.assignment_fence();
-                
-                meta.unassign();
-                // If there are more than two remaining options, this option took many steps, 
-                // and there are less than 100 jobs, execute the remaining options in parallel.
-                let parallel = iter.len() > 2 && result.steps > (num_jobs*100) as u32 && num_jobs < 100;
-                results.push((result, info, next.meta.borrow().stats.assignment_completed 
-                                         || next.meta.borrow().stats_buffer.assignment_completed));
-                if parallel { break }
+    pub fn restore(&mut self, frames: &mut Vec<W<Frame>>, solutions: &mut Vec<Vec<Solution>>, done: &mut dyn FnMut(&mut Prover) -> ControlFlow<()>) -> ControlFlow<()> {
+        let (Some(mut frame), Some(first)) = (frames.pop(), solutions.pop()) else { return done(self) };
+        let rest = frames.len();
+        let mut tried = Vec::new();
+        for Solution { mut meta, assignment, children } in first {
+            frame.borrow_mut().component.next = MetaInfo::new(meta.clone());
+            let assigned = self.assign(frame.clone(), assignment);
+            // The children of this element are assigned before the frames that remain.
+            for child in &assigned { frames.push(child.downgrade()) }
+            solutions.extend(children);
+            if assigned.is_empty() { self.completed.push(frame.clone()) }
+            frame.borrow_mut().children = Some(assigned);
+            self.restore(frames, solutions, done)?;
+            // Take the element back, with its children.
+            frames.truncate(rest);
+            let children = solutions.split_off(rest);
+            self.completed.retain(|f| *f != frame);
+            frame.borrow_mut().children = None;
+            let assignment = meta.borrow_mut().unassign();
+            tried.push(Solution { meta, assignment, children });
+        }
+        frames.push(frame);
+        solutions.push(tried);
+        ControlFlow::Continue(())
+    }
+
+    pub fn backtrack(&mut self, mut parent: W<Frame>) {
+        // Post-condition:
+        // 1) All frames with frame.parent as an ancestor are unassigned and dropped
+        // 2) frame.parent is unassigned and added back to self.leaves
+        let frame = parent.borrow_mut();
+        if let Some(children) = &frame.children {
+            let mut solutions = Vec::new();
+            // The cost of the cheapest solution of every child.
+            let mut cost = 1.0;
+            for child in children {
+                self.backtrack(child.downgrade());
+                cost *= child.borrow().solution_entropy;
+                META_CONTROL.with_data_mut(|map| map.entry(child.borrow().component.next.bin)
+                    .or_insert_with(MetaStats::new).retire(child.borrow().solution_entropy));
+                solutions.push(child.downgrade().borrow_mut().solutions.drain(..).collect::<Vec<_>>());
+                frame.steps += child.borrow().steps;
+
+                // By our post-condition, child will now be unassigned and added to
+                // self.leaves, so we should remove it from self.leaves. We
+                // could do away with this (except for the leaf nodes) by making
+                // a backtrack_helper function that strictly does unassigning
+                // and only add back to self.leaves in the main backtrack
+                // function. However, one main assumption is that self.leaves is
+                // usually very small, so this isn't too pressing.
+                if let Some(i) = self.leaves.iter().position(|f| f.points_to(child)) {
+                    self.leaves.swap_remove(i);
+                }
+            }
+
+            let assignment = frame.component.next.meta.borrow_mut().unassign();
+            // The element is solved by any choice of a solution for each child.
+            if solutions.iter().all(|solutions| !solutions.is_empty()) {
+                frame.solution_entropy = frame.solution_entropy.min(cost * frame.total_weight / assignment.weight);
+                frame.solutions.push(Solution { meta: frame.component.next.meta.clone(), assignment, children: solutions });
+            }
+            frame.steps += 1;
+            frame.children = None;
+            self.completed.retain(|f| *f != parent);
+            self.leaves.push(parent);
+        }
+    }
+
+    fn parallelize(&self, frame: &Frame, max_depth: usize) -> bool {
+        let jobs = NUM_JOBS.load(Ordering::Relaxed);
+        let rich = frame.depth + 4 < max_depth && frame.fuel > 1e6 * (frame.component.meta_entropy + frame.extra_entropy);
+        jobs < 100 && frame.domain.len() > 2 && (rich || frame.steps as usize > 100 * (jobs + 1))
+    }
+
+    fn try_assign(&mut self, mut frame: W<Frame>, assn: Assignment) -> Option<Vec<S<Frame>>> {
+        let children = self.assign(frame.clone(), assn);
+        if children.iter().any(|x| x.borrow().prune()) {
+            frame.borrow_mut().component.next.meta.borrow_mut().unassign();
+            frame.borrow_mut().steps += 1;
+            frame.borrow_mut().unknown = true;
+            return None
+        }
+        Some(children)
+    }
+
+    fn parallel_step(&mut self, mut frame: W<Frame>, max_depth: usize) {
+        // The first prover to solve clears `run`, which stops the others.
+        let run = Run::new(Some(self.run.clone()));
+        let mut provers = Vec::new();
+        let mut domain = Vec::new();
+        domain.append(&mut frame.borrow_mut().domain);
+        let mut elements = Vec::new();
+        for assn in domain {
+            if let Some(children) = self.try_assign(frame.clone(), assn) {
+                frame.borrow_mut().children = Some(children);
+                // A copy on fresh memory that searches under the copy of `frame`.
+                let mut prover = Self::new(self.decl.clone(), run.clone());
+                prover.leaves.clear();
+                prover.replay(prover.root.downgrade(), self.root.downgrade(), Some(&frame));
+                provers.push(prover);
+                frame.borrow_mut().children = None;
+                elements.push(frame.borrow_mut().component.next.meta.borrow_mut().unassign());
             }
         }
 
-        // Create cloned provers for each remaining option. 
-        let provers: Vec<(Prover, W<Meta>, AssignmentInfo)> = iter.filter_map(
-            |(assignment, constraints, info, weight)| {
-            next.meta.borrow_mut().assign(assignment, constraints);
-
-            next.meta.borrow_mut().branching = total_weight / weight;
-            let result = Meta::try_clone(self.meta.downgrade());
-
-            next.meta.borrow_mut().unassign();
-            result.map(|(meta, map)| (
-                Prover { meta, next_root: map.get(&self.next_root).unwrap().clone() },
-                map.get(&next.meta).unwrap().clone(), info
-            ))
-        }).collect();
-        NUM_JOBS.fetch_add(provers.len(), Ordering::Acquire);
-
-        // Parallel iteration over remaining options. 
-        let more_results: Vec<(DFSResult, Prover, f64, AssignmentInfo, bool)> = provers.into_par_iter().map(
-            |(prover, translated_meta, info)| {
-            let result = prover.parallel_dfs(max_entropy, max_size, callback);
+        NUM_JOBS.fetch_add(provers.len(), Ordering::Relaxed);
+        let outcomes: Vec<Outcome> = provers.par_iter_mut().map(|prover| {
+            let mut outcome = prover.dfs(max_depth);
+            // A prover that solves after the first is considered interrupted.
+            if matches!(outcome, Outcome::Solved) && !run.flag.swap(false, Ordering::Relaxed) { 
+                outcome = Outcome::Interrupted 
+            }
             NUM_JOBS.fetch_sub(1, Ordering::Relaxed);
-            let mut steps = 0.0;
-            for child in translated_meta.borrow().assignment.as_ref().unwrap().args.iter() {
-                steps += child.borrow().stats.lifetime_steps + child.borrow().stats_buffer.lifetime_steps;
-            }
-            let assignment_completed = translated_meta.borrow().stats.assignment_completed 
-                                          || translated_meta.borrow().stats_buffer.assignment_completed;
-            (result, prover, steps, info, assignment_completed)
+            outcome
         }).collect();
 
-        // Accumulate the parallel results into self.
-        for (result, prover, steps, info, assignment_completed) in more_results {
-            self.accumulate(prover);
-            results.push((result, info, assignment_completed));
-            next.meta.borrow_mut().stats_buffer.dfs_steps += steps;
+        for (i, element) in elements.into_iter().enumerate() {
+            let root = provers[i].search_root.borrow();
+            match outcomes[i] {
+                Outcome::Solved => self.replay(frame.clone(), provers[i].search_root.clone(), None),
+                Outcome::Exhausted => frame.borrow_mut().unknown |= root.unknown,
+                Outcome::Interrupted => frame.borrow_mut().domain.push(element)
+            }
+            frame.borrow_mut().steps += root.steps;
         }
-        
-        // Accumulate statistics over sequential and parallel branches.
-        let mut acc = DFSResult { unknown_count: 0, steps: 1, entropy: next_result.meta_entropy, solution_count: 0, branching, attempts };
-        let mut weighted_entropy_gain = 0.0;
-        let mut max_steps = 0;
-        for (result, info, assignment_completed) in results {
-            info.log(&result, assignment_completed, next.meta.borrow().stats.dfs_completed 
-                                                                                  || next.meta.borrow().stats_buffer.dfs_completed);
-            weighted_entropy_gain += (result.entropy / next_result.meta_entropy) * (result.steps as f64);
-            if result.steps > max_steps { max_steps = result.steps }
-            acc.add(result);
-        }
-        let effective_branching_factor = if max_steps == 0 { 1.0 } else { acc.steps as f64 / max_steps as f64 };
-
-        next.meta.borrow_mut().stats_buffer.lifetime_steps += next.meta.borrow().stats_buffer.dfs_steps + next.meta.borrow().stats.dfs_steps;
-        let mut stats = next.meta.borrow().stats.clone();
-        stats.add(&next.meta.borrow().stats_buffer);
-
-        // End the attempt for next. 
-        next.meta.borrow_mut().stats.dfs_fence();
-        next.meta.borrow_mut().stats_buffer.dfs_fence();
-
-        next.log(&acc, weighted_entropy_gain / (acc.steps as f64 * effective_branching_factor), &stats);
-        acc
+        if frame.borrow().children.is_none() { self.leaves.push(frame) }
     }
 
-    /// Accumulate the statistics of `other` into self.
-    fn accumulate(&self, other: Prover) {
-        accumulate_stats(self.meta.downgrade(), other.meta.downgrade());
+    fn step(&mut self, mut frame: W<Frame>, max_depth: usize) -> bool {
+        if frame.borrow().depth >= max_depth { frame.borrow_mut().unknown = true; return false }
+        if self.parallelize(frame.borrow(), max_depth) { self.parallel_step(frame, max_depth); return true }
+        let Some(assn) = frame.borrow_mut().domain.pop() else { return false };
+        let Some(mut children) = self.try_assign(frame.clone(), assn) else {
+            self.leaves.push(frame);
+            return true;
+        };
+        for child in children.iter_mut() {
+            child.borrow_mut().compute_domain();
+            self.leaves.push(child.downgrade());
+        }
+        if children.is_empty() { self.completed.push(frame.clone()) }
+        frame.borrow_mut().children = Some(children);
+        true
     }
-}
 
+    fn select_leaf(&self) -> Option<usize> {
+        for (i, frame) in self.leaves.iter().enumerate() {
+            if frame.borrow().component.next.has_rigid_equation { return Some(i); }
+        }
 
-/// Transfer the assignment and stats from `from` to `to`. Returns the translation of `meta`, if present. 
-pub fn transfer(from: W<Meta>, mut to: W<Meta>, map: &mut HashMap<W<Meta>, W<Meta>>) -> bool {
-    to.borrow_mut().stats.add(&from.borrow().stats);
-    to.borrow_mut().stats.add(&from.borrow().stats_buffer);
-    to.borrow_mut().has_rigid_equation = from.borrow().has_rigid_equation;
-    to.borrow_mut().branching = from.borrow().branching;
-    map.insert(from.clone(), to.clone());
+        let mut best = None;
+        let mut best_share = f64::NEG_INFINITY;
+        for (i, frame) in self.leaves.iter().enumerate() {
+            let frame = frame.borrow();
+            let share = frame.component.meta_entropy / (frame.fuel - frame.extra_entropy);
+            if share > best_share {
+                best_share = share;
+                best = Some(i);
+            }
+        }
+        best
+    }
 
-    let Some(from_assn) = &from.borrow().assignment else { return true; };
-    
-    let sub_es = to.borrow().gamma.sub_es(from_assn.head.0);
-    let Some(Some((to_assn, constraints, _info))) =
-        test(from_assn.head, sub_es.linked.unwrap(), to.clone()) else {
-            return false;
+    fn dfs(&mut self, max_depth: usize) -> Outcome {
+        while self.run.get() {
+            let Some(index) = self.select_leaf() else { return Outcome::Solved };
+
+            let frame = self.leaves.swap_remove(index);
+            if !self.step(frame.clone(), max_depth) { 
+                if frame == self.search_root { return Outcome::Exhausted }
+                frame.borrow().log();
+                let mut parent = frame.borrow().parent.clone().unwrap();
+                parent.borrow_mut().unknown |= frame.borrow().unknown;
+                if frame.borrow().solutions.is_empty() || parent.borrow().children.as_ref().unwrap().iter()
+                    .all(|child| child.borrow().children.is_none() && child.borrow().domain.is_empty()) {
+                    self.backtrack(parent);
+                }
+            }
+        }
+        self.backtrack(self.search_root.clone());
+        Outcome::Interrupted
+    }
+
+    fn replay(&mut self, mut new_frame: W<Frame>, orig_frame: W<Frame>, mut search_root: Option<&W<Frame>>) {
+        if search_root == Some(&orig_frame) {
+            self.search_root = new_frame.clone();
+            search_root = None;
+        }
+        // Components list their metavariables in the same order in both trees.
+        let orig_meta = orig_frame.borrow().component.next.meta.clone();
+        let i = orig_frame.borrow().component.unassigned.iter().position(|m| *m == orig_meta).unwrap();
+        let meta = new_frame.borrow().component.unassigned[i].clone();
+        new_frame.borrow_mut().component.next = MetaInfo::new(meta.clone());
+        new_frame.borrow_mut().initialize(orig_frame.borrow().fuel, orig_frame.borrow().extra_entropy);
+        new_frame.borrow_mut().total_weight = orig_frame.borrow().total_weight;
+
+        // An unassigned frame is a frontier leaf: nothing to replay.
+        let Some(orig_children) = &orig_frame.borrow().children else {
+            if search_root.is_none() {
+                new_frame.borrow_mut().compute_domain();
+                self.leaves.push(new_frame);
+            }
+            return
         };
 
-    to.borrow_mut().assign(to_assn, constraints);
-
-    from_assn.args.iter().zip(to.borrow().assignment.as_ref().unwrap().args.iter()).all(
-        |(from_child, to_child)|
-        transfer(from_child.downgrade(), to_child.downgrade(), map)
-    )
-}
-
-/// Accumulate the statistics of `from` into `to`.
-fn accumulate_stats(mut to: W<Meta>, from: W<Meta>) {
-    to.borrow_mut().stats_buffer.add(&from.borrow().stats_buffer);
-    if to.borrow().assignment.is_none() { return; }
-
-    let zipped_args = to.borrow().assignment.as_ref().unwrap().args.iter()
-        .zip(from.borrow().assignment.as_ref().unwrap().args.iter());
-    for (to_child, from_child) in zipped_args {
-        accumulate_stats(to_child.downgrade(), from_child.downgrade());
-    }
-}
-
-impl Meta {
-    /// Return a clone of this metvariable and a map of metavariables between this and the new clone, with `stats_buffer` moved into `stats`.
-    pub fn try_clone(meta: W<Meta>) -> Option<(S<Meta>, HashMap<W<Meta>, W<Meta>>)> {
-        let new = S::new(Meta::new(meta.borrow().typ.as_ref().unwrap().clone()));
-        let mut map = HashMap::default();
-        if transfer(meta, new.downgrade(), &mut map) {
-            return Some((new, map))
+        let assn = new_frame.borrow().element(orig_meta.borrow().assignment.as_ref().unwrap().head);
+        
+        if search_root.is_none() {
+            for assignment in &orig_frame.borrow().domain {
+                let element = new_frame.borrow().element(assignment.head);
+                new_frame.borrow_mut().domain.push(element);
+            }
         }
-        return None
+
+        // Replay the assignment: `split` yields the child frames in the original order.
+        let children = self.assign(new_frame.clone(), assn);
+        // Under the search root, the frame keeps its cutoff, and its children their statistics.
+        if search_root.is_none() {
+            new_frame.borrow_mut().unknown |= orig_frame.borrow().unknown;
+            for i in 0..children.len() {
+                children[i].downgrade().borrow_mut().steps = orig_children[i].borrow().steps;
+                children[i].downgrade().borrow_mut().entropy_gain = orig_children[i].borrow().entropy_gain;
+            }
+            if children.is_empty() { self.completed.push(new_frame.clone()) }
+        }
+        for i in 0..children.len() {
+            self.replay(children[i].downgrade(), orig_children[i].downgrade(), search_root);
+        }
+        new_frame.borrow_mut().children = Some(children);
     }
 }
+
+unsafe impl Send for Prover {}
+unsafe impl Sync for Prover {}

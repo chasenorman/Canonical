@@ -1,10 +1,11 @@
 use canonical_core::core::*;
-use canonical_core::prover::Prover;
+use canonical_core::prover::{Prover, Run};
 pub mod ir;
 pub mod refine;
 pub mod reduction;
+pub mod ab;
 use ir::*;
-use canonical_core::stats::STEP_COUNT;
+use std::ops::ControlFlow;
 use std::time::SystemTime;
 // use crate::refine::{AppState, start_server};
 
@@ -70,16 +71,22 @@ macro_rules! P {
     };
 }
 
-/// Entrypoint for CLI, which reads a problem from a json file. 
-/// You can create a json file using the `+debug` tactic option.
+
+/// Entrypoint for CLI: solve `lean/debug.json`, written by the `+debug` tactic option.
 #[tokio::main]
-pub async fn main() {
+async fn main() {
+    // A/B test a change on random examples from `Results/`: gate it on an `AtomicBool`, here `FLAG`.
+    // Usage: `canonical-compat [count] [seed]` (defaults: 30 examples, time-based seed).
+    // let count = std::env::args().nth(1).and_then(|arg| arg.parse().ok()).unwrap_or(30);
+    // let seed = std::env::args().nth(2).and_then(|arg| arg.parse().ok());
+    // ab::ab_test(count, seed, |enabled| FLAG.store(enabled, Ordering::Relaxed));
+
     let problem = IRDecl::load("lean/debug.json".to_string());
     let (decl, tokens) = problem.to_problem();
     canonical_core::ai::start(&tokens);
 
     // let state = AppState {
-    //     current: Prover::new(decl.downgrade()).meta,
+    //     current: Prover::new(decl.downgrade(), Run::new(None)),
     //     undo: Vec::new(),
     //     redo: Vec::new(),
     //     autofill: true,
@@ -89,23 +96,13 @@ pub async fn main() {
 
     // start_server(state).await;
 
-    // Print step count each second.
-    std::thread::spawn(move || {
-        let mut prev = 0;
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            let count = STEP_COUNT.load(std::sync::atomic::Ordering::Relaxed);
-            println!("total: {}", count);
-            println!("t/s: {}", count - prev);
-            prev = count;
-        }
-    });
-    
+    let mut prover = Prover::new(decl.downgrade(), Run::new(None));
     let now = SystemTime::now();
-    Prover::new(decl.downgrade()).prove(&|term: Term| {
-        let mut owned_linked = Vec::new();
-        println!("{}", now.elapsed().unwrap().as_secs_f32());
-        println!("{}", IRSpine::from_body::<false>(term.whnf::<false, ()>(&mut owned_linked, &mut (), false), false));
-        std::process::exit(0);
-    }, true);
+    let solutions = prover.prove(1, true);
+    println!("{}", now.elapsed().unwrap().as_secs_f32());
+    let root = prover.search_root.clone();
+    let _ = prover.restore(&mut vec![root], &mut vec![solutions], &mut |prover| {
+        println!("{}", IRExpr::from(&*prover).spine);
+        ControlFlow::Break(())
+    });
 }

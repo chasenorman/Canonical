@@ -115,6 +115,19 @@
             padding: 5px;
         }
 
+        .involved {
+            padding: 5px;
+        }
+
+        .involved .meta {
+            display: inline-block;
+            margin-bottom: 3px;
+        }
+
+        .involved .constraint {
+            padding: 3px 5px 3px 12px;
+        }
+
         .fail {
             text-align: center;
             line-height: 50px;
@@ -207,6 +220,7 @@
             cursor: pointer;
         }
     </style>
+    <style id="components"></style>
 
     <script>
         var radios = [];
@@ -222,6 +236,11 @@
             const res = await fetch('/term', { method: 'POST' });
             const data = await res.json();
             document.getElementById("term").innerHTML = data.html;
+            // Shade the other metavariables in the component of the selected one.
+            document.getElementById("components").textContent = data.components.map(component => {
+                const ids = component.map(id => `[id="${id}"]`).join(',');
+                return `#term:has(:is(${ids}):checked) :is(${ids}):not(:checked) ~ .tooltip > .meta { filter: brightness(0.93); }`;
+            }).join('\n');
             if (data.next) {
                 document.getElementById(data.next.toString()).checked = true;
             }
@@ -369,6 +388,7 @@
                         removeSelected();
                         options[index].classList.add('selected');
                     } else if (e.key === 'Enter' && index !== null) {
+                        e.preventDefault();
                         options[index].click();
                     }
                 }
@@ -401,7 +421,7 @@
         </div>
     </div>
     <br>
-    <form id="term"></form>
+    <form id="term" onsubmit="return false"></form>
     <div class="centered" style="padding-top: 50px;">
         <b id='done'>Goals accomplished 🎉</b>
     </div>

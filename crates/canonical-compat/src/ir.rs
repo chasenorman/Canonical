@@ -1,15 +1,16 @@
 use canonical_core::core::*;
 use canonical_core::memory::{S, W};
 use canonical_core::ai::Tokenization;
-use canonical_core::search::test;
+use canonical_core::prover::Prover;
 use canonical_core::compiler::compile;
-use canonical_core::heuristic::reset_weights;
 use std::fmt;
 use serde::{Serialize, Deserialize};
 use std::fs::File;
 use crate::reduction::*;
-use canonical_core::stats::SearchInfo;
+use canonical_core::stats::reset_weights;
 use std::any::Any;
+use std::collections::HashSet;
+use canonical_core::core::Index::Param;
 
 /// Render a constraint stuck on a metavariable for the debug tooltip, recovering its concrete type.
 fn constraint_html(c: &dyn Constraint, owned_linked: &mut Vec<S<Linked>>) -> String {
@@ -35,8 +36,12 @@ pub struct IREquation {
     #[serde(skip)]
     pub attribution: Vec<String>,
     pub is_redex: bool,
+    /// Examples saved before this field existed treated every rule as speculative.
+    #[serde(default = "speculative")]
     pub speculative: bool
 }
+
+fn speculative() -> bool { true }
 
 /// A declaration, with a variable `name`, optional `typ`, and defining `equations`.
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
@@ -78,22 +83,25 @@ impl IRDecl {
     /// Translate this declaration, compiling `equations` and `typ` into `decl`.
     /// Equations on a let (`LET`) define reduction, as rewrite rules and redexes;
     /// equations on a param constrain the instantiation of its variables, checked as `Equation`s.
+    /// Returns the goal-polarity `Decl`s used by `typ`.
     fn translate<const LET: bool>(&self, decl: &mut S<Decl>, es: &ES, owned_linked: &mut Vec<S<Linked>>,
-        position: &[Position], tokens: &mut Tokenization, polarity: Option<Polarity>) {
+        position: &[Position], tokens: &mut Tokenization, polarity: Option<Polarity>) -> HashSet<W<Decl>> {
         if LET {
             let mut owned_bindings = Vec::new();
             decl.borrow_mut().rules = to_rules(&self.equations, es, owned_linked, &mut owned_bindings, position, tokens);
             decl.borrow_mut().redexes = to_redexes(&self.equations, es);
             decl.borrow_mut()._owned_bindings = owned_bindings;
         } else {
-            decl.borrow_mut().constraints = self.equations.iter().enumerate().map(|(i, c)| (
-                S::new(c.lhs.to_body(es.clone(), S::new(Bindings { params: Vec::new(), lets: Vec::new() }), Vec::new(), 
-                    &extend(position, &[Position::Rule(i), Position::LHS]), tokens)),
-                S::new(c.rhs.to_body(es.clone(), S::new(Bindings { params: Vec::new(), lets: Vec::new() }), Vec::new(),
-                    &extend(position, &[Position::Rule(i), Position::RHS]), tokens)),
-                c.is_redex
-            )).collect();
+            for (i, c) in self.equations.iter().enumerate() {
+                let (lhs, mut used) = c.lhs.to_body(es.clone(), S::new(Bindings { params: Vec::new(), lets: Vec::new() }), Vec::new(), 
+                    &extend(position, &[Position::Rule(i), Position::LHS]), tokens);
+                let (rhs, rhs_used) = c.rhs.to_body(es.clone(), S::new(Bindings { params: Vec::new(), lets: Vec::new() }), Vec::new(),
+                    &extend(position, &[Position::Rule(i), Position::RHS]), tokens);
+                used.extend(rhs_used);
+                decl.borrow_mut().constraints.push((S::new(lhs), S::new(rhs), c.is_redex, mvars(es, &used)));
+            }
         }
+        let mut used = HashSet::new();
         if let (Some(polarity), Some(typ)) = (polarity, &self.typ) {
             let list = match polarity {
                 Polarity::Goal => &mut tokens.goals,
@@ -101,10 +109,15 @@ impl IRDecl {
             };
             decl.borrow_mut().index = list.len();
             list.push(decl.downgrade());
-            decl.borrow_mut().typ = Some(typ.to_expr(es, &extend(position, &[Position::Type]), tokens, Some(polarity)));
+            let (typ, typ_used, codomain_mvars, types_mvars) = typ.to_expr(es, &extend(position, &[Position::Type]), tokens, Some(polarity));
+            decl.borrow_mut().typ = Some(typ);
+            decl.borrow_mut().codomain_mvars = codomain_mvars;
+            decl.borrow_mut().types_mvars = types_mvars;
+            used = typ_used;
         } else {
             tokens.tokens.push((position.to_vec(), decl.downgrade()));
         }
+        used
     }
 
     /// Translate this declaration into a `Decl` to be solved for by a `Prover` and compile the problem.
@@ -137,23 +150,22 @@ fn _get_rules(term: &Term, attribution: &mut Vec<String>, owned_linked: &mut Vec
     }
 }
 
-/// Create a `Decl` with the `preferred_name`, appending a suffix such that it is not contained in `es`.
-fn disambiguate_decl(preferred_name: &String, es: &ES) -> Decl {
-    let mut count = 0;
-    let mut name = preferred_name.clone();
-    while es.index_of( &name).is_some() {
-        count += 1;
-        name = preferred_name.clone() + &count.to_string();
-    }
-    Decl::new(name, Vec::new())
-}
-
-/// Construct a copy of `bindings` such that the names are not already in `es`.
+/// Construct a copy of `bindings` such that the names are distinct from each other and those in `es`.
 fn disambiguate(bindings: W<Bindings>, es: &ES) -> Bindings {
-    let params = bindings.borrow().params.iter().map(
-        |b| S::new(disambiguate_decl(&b.borrow().name, es))).collect();
-    let lets = bindings.borrow().lets.iter().map(
-        |b| S::new(disambiguate_decl(&b.borrow().name, es))).collect();
+    let mut taken: Vec<String> = Vec::new();
+    let mut fresh = |b: &S<Decl>| {
+        let preferred = &b.borrow().name;
+        let mut name = preferred.clone();
+        let mut count = 0;
+        while es.index_of(&name).is_some() || taken.contains(&name) {
+            count += 1;
+            name = preferred.clone() + &count.to_string();
+        }
+        taken.push(name.clone());
+        S::new(Decl::new(name, Vec::new()))
+    };
+    let params = bindings.borrow().params.iter().map(&mut fresh).collect();
+    let lets = bindings.borrow().lets.iter().map(&mut fresh).collect();
     Bindings { params, lets }
 }
 
@@ -222,11 +234,9 @@ impl IRSpine {
         let varname = "?&NoBreak;".to_string() + &meta.borrow().typ.as_ref().unwrap().0.borrow().name;
         let meta_id = meta.borrow() as *const Meta as usize;
 
-        let options = meta.borrow().gamma.iter_unify(
-            meta.borrow().typ.as_ref().unwrap().0.clone()
-        ).filter_map(|(db, linked)| {
+        let options = meta.borrow().gamma.iter().filter_map(|(db, linked)| {
             if let Some(Some(result)) = test(db, linked, meta.clone()) {
-                let name = result.0.decl.borrow().name.clone();
+                let name = result.decl.borrow().name.clone();
 
                 let (index, def) = match db.1 {
                     Index::Param(i) => (i, false),
@@ -257,38 +267,58 @@ impl IRSpine {
 
     /// Finds the head `DeBruijnIndex` in the `es` and creates a Meta with `bindings` and recursively converted arguments.
     pub fn to_body(&self, es: ES, bindings: S<Bindings>, owned_linked: Vec<S<Linked>>, 
-        position: &[Position], tokens: &mut Tokenization) -> Meta {
+        position: &[Position], tokens: &mut Tokenization) -> (Meta, HashSet<W<Decl>>) {
         let (head, decl) = es.index_of(&self.head).expect(&format!("Undeclared variable: {}", self.head));
         tokens.tokens.push((position.to_vec(), decl.clone()));
-        let args = self.args.iter().enumerate().map(|(i, t)|
-            t.to_expr(&es, &extend(position, &[Position::Arg(i)]), tokens, None)).collect();
+        let mut used = HashSet::new();
+        if matches!(decl.borrow().polarity, Some(Polarity::Goal)) { used.insert(decl.clone()); } // TODO consider reduction rules
+        let mut args = Vec::new();
+        for (i, t) in self.args.iter().enumerate() {
+            let (arg, arg_used, _, _) = t.to_expr(&es, &extend(position, &[Position::Arg(i)]), tokens, None);
+            args.push(arg);
+            used.extend(arg_used);
+        }
  
-        Meta {
-            assignment: Some(Assignment { head, args, decl, changes: Vec::new(), _owned_linked: owned_linked, has_rigid_type: true, var_type: None }),
+        (Meta {
+            assignment: Some(Assignment { head, args, decl, weight: 1.0, constraints: Vec::new(), changes: Vec::new(), _owned_linked: owned_linked, var_type: None,
+                typing_involved: Vec::new(), equations_involved: Vec::new() }),
             typ: None,
             gamma: es,
             constraints: Vec::new(),
             bindings: bindings.downgrade(),
             from_original_problem: true,
             _owned_bindings: Some(bindings),
-            stats: SearchInfo::new(),
-            stats_buffer: SearchInfo::new(),
-            has_rigid_equation: false,
-            branching: 1.0,
             parent: None,
+            gamma_involved: Vec::new(),
+            typ_involved: Vec::new(),
+            dependence: 0
+        }, used)
+    }
+}
+
+/// For each node of `es`, the indices of the parameters in `used`.
+fn mvars(es: &ES, used: &HashSet<W<Decl>>) -> Vec<Vec<usize>> {
+    let mut buckets = vec![Vec::new(); es.length()];
+    for (DeBruijnIndex(DeBruijn(d), index), linked) in es.iter() {
+        if let Param(i) = index {
+            if used.contains(&linked.borrow().node.bindings.borrow()[index].downgrade()) {
+                buckets[d as usize].push(i);
+            }
         }
     }
+    buckets
 }
 
 impl IRExpr {
     /// Extend `es` with fresh `Decl`s for `self.params` and `self.lets`, without compiling equations.
+    /// The new `Decl`s have the given `polarity`.
     pub fn add_local(&self, es: &ES, owned_linked: &mut Vec<S<Linked>>, 
-        position: &[Position]) -> (ES, S<Bindings>) {
+        position: &[Position], polarity: Option<Polarity>) -> (ES, S<Bindings>) {
         let bindings = S::new(Bindings {
             params: self.params.iter().enumerate().map(|(i, d)| 
-                S::new(d.to_decl(extend(position, &[Position::Param(i)])))).collect(),
+                S::new(Decl { polarity, ..d.to_decl(extend(position, &[Position::Param(i)])) })).collect(),
             lets: self.lets.iter().enumerate().map(|(i, d)| 
-                S::new(d.to_decl(extend(position, &[Position::Let(i)])))).collect()
+                S::new(Decl { polarity, ..d.to_decl(extend(position, &[Position::Let(i)])) })).collect()
         });
 
         let node = Node {
@@ -299,22 +329,33 @@ impl IRExpr {
     }
 
     /// Convert to the codomain `Meta`, translating each declaration in the extended ES.
-    pub fn to_expr(&self, es: &ES, position: &[Position], tokens: &mut Tokenization, polarity: Option<Polarity>) -> S<Meta> {
+    /// Also returns the goal-polarity `Decl`s used from outside, and the `codomain_mvars` and `types_mvars`
+    /// of the `Decl` whose type this is.
+    pub fn to_expr(&self, es: &ES, position: &[Position], tokens: &mut Tokenization,
+        polarity: Option<Polarity>) -> (S<Meta>, HashSet<W<Decl>>, Vec<Vec<usize>>, Vec<Vec<usize>>) {
         let mut owned_linked = Vec::new();
-        let (es, mut bindings) = self.add_local(es, &mut owned_linked, position);
+        let (es, mut bindings) = self.add_local(es, &mut owned_linked, position, polarity.map(Polarity::opposite));
+        let local: Vec<W<Decl>> = bindings.borrow().params.iter().chain(&bindings.borrow().lets).map(|d| d.downgrade()).collect();
 
+        let mut types_used = HashSet::new();
         for i in 0..self.params.len() {
             let decl = &mut bindings.borrow_mut().params[i];
             let position = extend(position, &[Position::Param(i)]);
-            self.params[i].translate::<false>(decl, &es, &mut owned_linked, &position, tokens, polarity.map(Polarity::opposite));
+            types_used.extend(self.params[i].translate::<false>(decl, &es, &mut owned_linked, &position, tokens, polarity.map(Polarity::opposite)));
         }
         for i in 0..self.lets.len() {
             let decl = &mut bindings.borrow_mut().lets[i];
             let position = extend(position, &[Position::Let(i)]);
-            self.lets[i].translate::<true>(decl, &es, &mut owned_linked, &position, tokens, polarity.map(Polarity::opposite));
+            types_used.extend(self.lets[i].translate::<true>(decl, &es, &mut owned_linked, &position, tokens, polarity.map(Polarity::opposite)));
         }
 
-        S::new(self.spine.to_body(es, bindings, owned_linked, position, tokens))
+        let (codomain, mut used) = self.spine.to_body(es.clone(), bindings, owned_linked, position, tokens);
+        let codomain_mvars = mvars(&es, &used);
+        let types_mvars = mvars(&es, &types_used);
+
+        used.extend(types_used);
+        used.retain(|d| !local.contains(d));
+        (S::new(codomain), used, codomain_mvars, types_mvars)
     }
 
     pub fn from_lambda<const RULES: bool>(term: Term, bindings: W<Bindings>, html: bool) -> IRExpr {
@@ -326,6 +367,14 @@ impl IRExpr {
         let goal_rules = term.base.borrow().typ.as_ref().map(|typ| get_rules(&typ.codomain())).unwrap_or_default();
         // TODO special WHNF that does not get stuck and does not unfold definitions
         IRExpr { params, lets, spine: IRSpine::from_body::<RULES>(term.whnf::<RULES, ()>(&mut owned_linked, &mut (), false), html), goal_rules }
+    }
+}
+
+impl From<&Prover> for IRExpr {
+    fn from(prover: &Prover) -> IRExpr {
+        let term = prover.get_term();
+        let bindings = term.base.borrow().gamma.linked.as_ref().unwrap().borrow().node.bindings.clone();
+        IRExpr::from_lambda::<false>(term, bindings, false)
     }
 }
 

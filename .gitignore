@@ -137,4 +137,6 @@ lean/generated-rust-lib/*
 .lake
 lake-manifest.json
 
+Results
+Results/*
 lean/debug.json

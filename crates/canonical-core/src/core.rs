@@ -1,11 +1,12 @@
 use Index::*;
 use crate::memory::{S, W, WVec};
+use crate::stats::weight;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::iter;
-use crate::stats::SearchInfo;
 use std::cell::RefCell;
 use std::ops::ControlFlow;
 use core::slice::Iter;
+use std::hash::{Hash, Hasher};
 
 #[cfg(all(feature = "mimalloc", feature = "host-mimalloc"))]
 compile_error!("features `mimalloc` and `host-mimalloc` are mutually exclusive: \
@@ -58,10 +59,6 @@ thread_local! {
     static COUNTER: RefCell<u64> = RefCell::new(THREAD_COUNTER.fetch_add(1, Ordering::AcqRel));
 }
 
-pub fn guard_overflow() {
-    if stacker::remaining_stack().unwrap() < 32 * 1024 { panic!("Stack overflow.") }
-}
-
 /// Generates a fresh `u64` to serve as a variable identifier.
 pub fn next_u64() -> u64 {
     COUNTER.with(|c| {
@@ -95,13 +92,19 @@ pub struct Assignment {
     /// `decl` (redundantly) contains the `Decl` of the `head` symbol in the context Gamma
     pub decl: W<Decl>,
 
+    /// The model's weight of `decl` for the goal: its share of the frame's fuel.
+    pub weight: f64,
+
+    /// The constraints to push onto `changes`, one each: empty while assigned.
+    pub constraints: Vec<Box<dyn Constraint>>,
     /// `changes` and `_owned_linked` allow us to return to the previous state during backtracking.
     pub changes: Vec<W<Meta>>,
     pub _owned_linked: Vec<S<Linked>>, // never accessed, only used for ownership.
 
-    /// True if the codomain of `head` is not stuck on a metavariable, for heuristics.
-    pub has_rigid_type: bool,
-    pub var_type: Option<Type>
+    pub var_type: Option<Type>,
+
+    pub typing_involved: Vec<W<Meta>>,
+    pub equations_involved: Vec<Vec<W<Meta>>>
 }
 
 /// The core data structure for terms and metavariables, consisting of an `assignment`
@@ -121,14 +124,11 @@ pub struct Meta {
 
     pub _owned_bindings: Option<S<Bindings>>, // exclusively for ownership purposes.
 
-    /// Statistics and heuristics information.
-    /// Statistics are generally accumulated in `stats_buffer`, but this must be reset during parallel processing,
-    /// such that we can accumulate the updates from each thread. So, we transfer `stats_buffer` to `stats`.
-    pub stats: SearchInfo,
-    pub stats_buffer: SearchInfo,
-    pub has_rigid_equation: bool,
-    pub branching: f64,
-    pub parent: Option<W<Meta>>
+    pub parent: Option<W<Meta>>,
+
+    pub gamma_involved: Vec<W<Meta>>,
+    pub typ_involved: Vec<W<Meta>>,
+    pub dependence: u32
 }
 
 impl Meta {
@@ -141,57 +141,128 @@ impl Meta {
             bindings: typ.0.borrow().typ.as_ref().unwrap().borrow().bindings.clone(),
             from_original_problem: false,
             _owned_bindings: None,
-            stats: SearchInfo::new(),
-            stats_buffer: SearchInfo::new(),
-            has_rigid_equation: false,
-            branching: 1.0,
             parent: None,
-            typ: Some(typ)
+            typ: Some(typ),
+            gamma_involved: Vec::new(),
+            typ_involved: Vec::new(),
+            dependence: 0
         }
     }
 
     /// Checks that the assignment made to `self` does not violate a constraint.
-    /// If successful, outputs the new constraints and updates the `changes` of the assignment.
-    pub fn test_assignment(&mut self, this: W<Meta>) -> Option<Vec<Box<dyn Constraint>>> {
-        let mut new_constraints: Vec<Box<dyn Constraint>> = Vec::new();
+    /// If successful, updates the `constraints` and `changes` of the assignment.
+    pub fn test_assignment(&mut self, this: W<Meta>) -> bool {
         let assn = self.assignment.as_mut().unwrap();
 
+        let premise_type = assn.var_type.as_ref().unwrap();
+        let goal_type = self.typ.as_ref().unwrap();
+
         // check the type of `self` with the codomain of the `var_type
-        if (!Equation { premise: assn.var_type.as_ref().unwrap().codomain(), goal: self.typ.as_ref().unwrap().codomain(), allow_redexes: false }
-            .reduce(&mut new_constraints, &mut assn.changes, &mut assn._owned_linked)) { return None; }
+        if (!Equation { premise: premise_type.codomain(), goal: goal_type.codomain(), allow_redexes: false, parent: this.clone(), index: None }
+            .reduce(&mut assn.constraints, &mut assn.changes, &mut assn._owned_linked)) { return false }
 
         if !assn.decl.borrow().redexes.iter().all(|redex|
             RedexConstraint {
+                root: this.clone(),
                 instructions: WVec::new(redex),
                 position: 0,
                 blame: this.clone(),
-            }.reduce(&mut new_constraints, &mut assn.changes, &mut assn._owned_linked)
-        ) { return None; }
+            }.reduce(&mut assn.constraints, &mut assn.changes, &mut assn._owned_linked)
+        ) { return false }
 
         if !self.constraints.iter().all(|c|
-            c.reduce(&mut new_constraints, &mut assn.changes, &mut assn._owned_linked)
-        ) { return None }
+            c.reduce(&mut assn.constraints, &mut assn.changes, &mut assn._owned_linked)
+        ) { return false }
 
-        return Some(new_constraints);
+        assn.typing_involved = goal_type.1.get_many(&goal_type.0.borrow().codomain_mvars);
+        assn.typing_involved.extend(premise_type.1.get_many(&premise_type.0.borrow().codomain_mvars));
+
+        true
+    }
+
+    pub fn codomain_dependence<const ADD: bool>(&self) {
+        for mut mvar in self.typ_involved.iter().cloned() {
+            if ADD { mvar.borrow_mut().dependence += 1 } else { mvar.borrow_mut().dependence -= 1 }
+        }
     }
 
     /// Perform an (already tested) assignment.
-    pub fn assign(&mut self, mut assn: Assignment, constraints: Vec<Box<dyn Constraint>>) {
+    pub fn assign(&mut self, assn: Assignment) {
         // store constraints with their stuck metavariable
-        for (item, slot) in constraints.into_iter().zip(assn.changes.iter_mut()) {
-            slot.borrow_mut().constraints.push(item)
+        let assn = self.assignment.insert(assn);
+        for (constraint, meta) in assn.constraints.drain(..).zip(&mut assn.changes) {
+            meta.borrow_mut().constraints.push(constraint)
         }
-        self.assignment = Some(assn);
+        self.codomain_dependence::<false>();
+        for arg in &self.assignment.as_ref().unwrap().args {
+            arg.borrow().codomain_dependence::<true>();
+        }
     }
 
     /// Unassign the metavariable, returning constraints to their pre-assignment state.
-    pub fn unassign(&mut self) {
-        let assn = self.assignment.as_mut().unwrap();
-        for meta in assn.changes.iter_mut() {
-            meta.borrow_mut().constraints.pop();
+    pub fn unassign(&mut self) -> Assignment {
+        let mut assn = self.assignment.take().unwrap();
+        // Note that constraints on the same metavariable may change order.
+        for meta in &mut assn.changes {
+            assn.constraints.push(meta.borrow_mut().constraints.pop().unwrap())
         }
-        self.assignment = None;
+        self.codomain_dependence::<true>();
+        for arg in &assn.args {
+            arg.borrow().codomain_dependence::<false>();
+        }
+        assn
     }
+}
+
+/// Construct and test the `Assignment` from refining `meta` with `head`.
+pub fn test(head: DeBruijnIndex, curr: W<Linked>, mut meta: W<Meta>) -> Option<Option<Assignment>> {
+    let Some(context) = curr.borrow().node.entry.context.as_ref() else { return None };
+    let Some(tb) = context.0.borrow().typ.as_ref().unwrap().borrow().bindings.borrow()[head.1].borrow().typ.as_ref() else { return None };
+    let args: Vec<S<Meta>> = tb.borrow().args_metas(Some(meta.clone()));
+    let gamma = meta.borrow().gamma.clone();
+    let mut _owned_linked = Vec::new();
+    let var_type = context.get(head.1, Entry::subst(Subst(WVec::new(&args), gamma.clone())), &mut _owned_linked);
+
+    let weight = weight(&meta.borrow().typ.as_ref().unwrap().0, &var_type.0);
+    meta.borrow_mut().assignment = Some(Assignment {
+        head, args, decl: var_type.0.clone(), weight, constraints: Vec::new(), changes: Vec::new(), _owned_linked,
+        var_type: Some(var_type.clone()),
+        typing_involved: Vec::new(),
+        equations_involved: Vec::new()
+    });
+
+    if !meta.clone().borrow_mut().test_assignment(meta.clone()) {
+        // Constraint violation.
+        meta.borrow_mut().assignment = None;
+        return Some(None);
+    }
+    
+    let mut assignment = meta.borrow_mut().assignment.take().unwrap();
+
+    // Calculate the `typ` and `gamma` of the new metavariables.
+    for i in 0..tb.borrow().bindings.borrow().params.len() {
+        let arg = assignment.args[i].borrow_mut(); 
+        let var_id = next_u64();
+        let let_id = next_u64();
+        let typ = var_type.get(Index::Param(i), 
+            Entry { params_id: var_id, lets_id: let_id, subst: None, context: None }, &mut assignment._owned_linked
+        );
+        arg.constraints = typ.0.borrow().constraints.iter().map(|(p, g, allow_redexes, indices)| {
+            let result: Box<dyn Constraint> = Box::new(Equation { premise: Term { base: p.downgrade(), es: var_type.1.clone() }, goal: Term { base: g.downgrade(), es: var_type.1.clone() }, allow_redexes: *allow_redexes, parent: meta.clone(), index: Some(assignment.equations_involved.len()) });
+            assignment.equations_involved.push(var_type.1.get_many(indices));
+            result
+        }).collect();
+        arg.gamma = gamma.append(Node {
+            entry: Entry { params_id: var_id, lets_id: let_id, subst: None, context: Some(typ.clone()) },
+            bindings: arg.bindings.clone()
+        }, &mut assignment._owned_linked);
+
+        arg.gamma_involved.extend(arg.gamma.involved());
+        arg.typ_involved.extend(typ.1.get_many(&typ.0.borrow().codomain_mvars));
+
+        arg.typ = Some(typ);
+    }
+    Some(Some(assignment))
 }
 
 pub trait Constraint: std::any::Any {
@@ -201,6 +272,9 @@ pub trait Constraint: std::any::Any {
 
     /// Whether this constraint enforces an assignment on the stuck metavariable.
     fn rigid(&self) -> bool { false }
+
+    /// The metavariables whose assignments might interact with this constraint.
+    fn involved(&self) -> Box<dyn Iterator<Item = W<Meta>> + '_>;
 }
 
 /// A definitional (judgmental) equality between two `Term`s.
@@ -210,11 +284,17 @@ pub struct Equation {
     pub premise: Term,
     /// `goal` is a subterm of the `codomain` of the `Type` of a metavariable
     pub goal: Term,
-    pub allow_redexes: bool
+    pub allow_redexes: bool,
+
+    /// The metavariable whose assignment created this equation, and its index in `equations_involved`
+    /// of that assignment, or `None` for the equation checking its type.
+    pub parent: W<Meta>,
+    pub index: Option<usize>
 }
 
 #[derive(Clone)]
 pub struct RedexConstraint {
+    pub root: W<Meta>,
     pub instructions: WVec<Instruction>,
     pub position: usize,
     /// The metavariable this constraint is currently walking from.
@@ -240,12 +320,17 @@ impl Constraint for RedexConstraint {
             i += 1;
         }
         constraints.push(Box::new(RedexConstraint {
+            root: self.root.clone(),
             instructions: self.instructions.clone(),
             position: i,
             blame: blame.clone(),
         }));
         changes.push(blame);
         return true
+    }
+
+    fn involved(&self) -> Box<dyn Iterator<Item = W<Meta>> + '_> {
+        Box::new(iter::once(self.root.clone()))
     }
 }
 
@@ -272,13 +357,14 @@ impl Constraint for Equation {
                             Equation {
                                 premise: premise.arg(i, Entry::vars(var_id), owned_linked),
                                 goal: goal.arg(i, Entry::vars(var_id), owned_linked),
-                                allow_redexes: self.allow_redexes
+                                allow_redexes: self.allow_redexes,
+                                parent: self.parent.clone(), index: self.index
                             }.reduce(constraints, changes, owned_linked)
                         )
                     }
                     WHNF(goal, Head::Meta(rhs)) => {
                         // goal is stuck, add an equation associated with goal_meta.
-                        constraints.push(Box::new(Equation { premise, goal, allow_redexes: self.allow_redexes }));
+                        constraints.push(Box::new(Equation { premise, goal, allow_redexes: self.allow_redexes, parent: self.parent.clone(), index: self.index }));
                         changes.push(rhs);
                         true
                     }
@@ -286,7 +372,7 @@ impl Constraint for Equation {
             }
             WHNF(premise, Head::Meta(lhs)) => {
                 // premise is stuck, add an equation associated with premise_meta.
-                constraints.push(Box::new(Equation { premise, goal: self.goal.clone(), allow_redexes: self.allow_redexes }));
+                constraints.push(Box::new(Equation { premise, goal: self.goal.clone(), allow_redexes: self.allow_redexes, parent: self.parent.clone(), index: self.index }));
                 changes.push(lhs);
                 true
             }
@@ -296,6 +382,14 @@ impl Constraint for Equation {
     fn rigid(&self) -> bool {
         matches!(self.premise.whnf::<true, ()>(&mut Vec::new(), &mut (), self.allow_redexes).1, Head::Var(_)) ||
         matches!(self.goal.whnf::<true, ()>(&mut Vec::new(), &mut (), self.allow_redexes).1, Head::Var(_))
+    }
+
+    fn involved(&self) -> Box<dyn Iterator<Item = W<Meta>> + '_> {
+        let assn = self.parent.borrow().assignment.as_ref().unwrap();
+        Box::new(match self.index {
+            None => &assn.typing_involved,
+            Some(i) => &assn.equations_involved[i]
+        }.iter().cloned())
     }
 }
 
@@ -381,13 +475,20 @@ pub enum Position {
 /// a let's equations are compiled into `rules` and `redexes`, and a param's into `constraints`.
 pub struct Decl {
     pub name: String,
-    pub constraints: Vec<(S<Meta>, S<Meta>, bool)>,
+    /// The `lhs` and `rhs` of each equation, whether it allows redexes, and all negative indices it uses.
+    pub constraints: Vec<(S<Meta>, S<Meta>, bool, Vec<Vec<usize>>)>,
     pub rules: Vec<Rule>,
     pub redexes: Vec<Vec<Instruction>>,
     pub typ: Option<S<Meta>>,
     pub position: Vec<Position>,
     pub _owned_bindings: Vec<S<Bindings>>,
-    pub index: usize
+    pub index: usize,
+    pub polarity: Option<Polarity>,
+
+    /// For negative `Decl`s, all negative indices used in the codomain of `typ`.
+    /// For positive `Decl`s, all negative indices used in the types of the bindings of `typ`.
+    pub codomain_mvars: Vec<Vec<usize>>,
+    pub types_mvars: Vec<Vec<usize>>
 }
 
 impl Decl {
@@ -400,7 +501,10 @@ impl Decl {
             typ: None,
             position,
             _owned_bindings: Vec::new(),
-            index: usize::MAX
+            index: usize::MAX,
+            polarity: None,
+            codomain_mvars: Vec::new(),
+            types_mvars: Vec::new()
         }
     }
 }
@@ -514,6 +618,30 @@ impl ES {
         self.iter().find(|(db, linked)| &linked.borrow().node.bindings.borrow()[db.1].borrow().name == name)
             .map(|(db, linked)| (db, linked.borrow().node.bindings.borrow()[db.1].downgrade()))
     }
+
+    /// The number of `Linked` nodes (explicit-substitution entries) in this `ES`.
+    pub fn length(&self) -> usize {
+        iter::successors(self.linked.clone(), |node|
+            node.borrow().tail.clone() // Iterate over the linked list.
+        ).count()
+    }
+
+    pub fn get_many(&self, indices: &[Vec<usize>]) -> Vec<W<Meta>> {
+        assert_eq!(self.length(), indices.len(),
+            "get_many: ES length does not match the input vector length");
+        iter::successors(self.linked.clone(), |node|
+            node.borrow().tail.clone() // Iterate over the linked list.
+        ).zip(indices).flat_map(|(linked, params)| params.iter().map(move |&j|
+            linked.borrow().node.entry.subst.as_ref().expect("not a subst!").0[j].downgrade()
+        )).collect()
+    }
+
+    pub fn involved(&self) -> impl Iterator<Item = W<Meta>> {
+        iter::successors(self.linked.clone(), |node|
+            node.borrow().tail.clone() // Iterate over the linked list.
+        ).filter_map(|linked| linked.borrow().node.entry.context.clone())
+        .flat_map(|typ| typ.1.get_many(&typ.0.borrow().types_mvars))
+    }
 }
 
 /// A Term is a `DeBruijnIndex`-ed `base` with an explicit substitution `es` 
@@ -562,7 +690,6 @@ impl Term {
 
     /// Computes the weak head normal form.
     pub fn whnf<const RULES: bool, C: Attribution>(&self, owned_linked: &mut Vec<S<Linked>>, attribution: &mut C, allow_redexes: bool) -> WHNF {
-        guard_overflow();
         if let Some(assn) = &self.base.borrow().assignment {
             let es = self.es.sub_es(assn.head.0);
 
@@ -605,7 +732,6 @@ impl <'a> WHNF {
     /// and `allow_redexes` is passed on to the reduction of arguments.
     fn pattern_match<C: Attribution>(&self, mut patterns: Vec<Matcher<'a>>, owned_linked: &mut Vec<S<Linked>>, attribution: &mut C,
         can_stuck: bool, allow_redexes: bool, stuck: &mut Option<W<Meta>>) -> ControlFlow<Term, Vec<Matcher<'a>>> {
-        guard_overflow();
         match &self.1 {
             Head::Meta(meta) => {
                 for i in (0..patterns.len()).rev() {
@@ -622,7 +748,7 @@ impl <'a> WHNF {
                 
                 for i in (0..patterns.len()).rev() {
                     if let Some(symbol) = patterns[i].pattern.next().unwrap() {
-                        let mut matcher = patterns.remove(i);
+                        let mut matcher = patterns.swap_remove(i);
                         if symbol.decl.eq(&var.decl) {
                             matcher.replacement.es = matcher.replacement.es.append(Node {
                                 entry: Entry::subst(Subst(WVec::new(&self.0.base.borrow().assignment.as_ref().unwrap().args), self.0.es.clone())),
@@ -681,11 +807,10 @@ impl Meta {
                 bindings: self.bindings.borrow()[Index::Param(i)].borrow().typ.as_ref().unwrap().borrow().bindings.clone(),
                 from_original_problem: false,
                 _owned_bindings: None,
-                stats: SearchInfo::new(),
-                stats_buffer: SearchInfo::new(),
-                has_rigid_equation: false,
-                branching: 1.0,
-                parent: parent.clone()
+                parent: parent.clone(),
+                gamma_involved: Vec::new(),
+                typ_involved: Vec::new(),
+                dependence: 0
             }))
         }
         args
@@ -717,14 +842,32 @@ impl Type {
 /// A variable from entry `entry_id` at position `index`,
 /// associated with `bind` from the original problem. 
 pub struct Var {
-    entry_id: u64,
+    pub entry_id: u64,
     index: Index,
     pub decl: W<Decl>
 }
 
-impl Var {
+impl PartialEq for Var {
     /// Two variables from the same entry at the same position are equal.
     fn eq(&self, other: &Self) -> bool {
         self.index == other.index && self.entry_id == other.entry_id
     }
 }
+
+impl Eq for Var {}
+impl Hash for Var {
+    fn hash<H>(&self, h: &mut H) where H: Hasher { 
+        h.write_u64(self.entry_id);
+        match self.index {
+            Param(i) => {
+                h.write_u8(0);
+                h.write_usize(i);
+            }
+            Let(i) => {
+                h.write_u8(255);
+                h.write_usize(i);
+            }
+        }
+    }
+}
+
