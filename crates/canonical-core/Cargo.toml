@@ -16,6 +16,8 @@ union-find = "0.4.4"
 burn = { version = "0.21.0", default-features = false, features = ["std", "dispatch", "ndarray", "webgpu"] }
 # The burn-onnx generated code loads its weights through `burn_store`.
 burn-store = "0.21.0"
+# Training examples are written as safetensors.
+safetensors = "0.7.0"
 
 [build-dependencies]
 burn-onnx = "0.21.0"

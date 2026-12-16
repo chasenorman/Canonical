@@ -1,7 +1,10 @@
 // https://github.com/leanprover/lean4/blob/master/src/include/lean/lean.h
 use std::ffi::{CStr, CString, c_char, c_void};
 use canonical_compat::ir::*;
+use canonical_core::ai::{self, Symbols};
 use canonical_core::prover::*;
+use std::collections::HashMap;
+use std::path::Path;
 use std::thread;
 use std::time::Duration;
 use std::sync::atomic::Ordering;
@@ -418,6 +421,23 @@ impl Lock {
     }
 }
 
+#[repr(C)]
+pub struct LeanSave {
+    m_header: LeanObject,
+    file: *const LeanStringObject,
+    metadata: *const LeanStringObject,
+    steps: u32
+}
+
+#[repr(C)]
+pub struct LeanSettings {
+    m_header: LeanObject,
+    save: *const LeanOption, // Option LeanSave
+    count: usize,
+    timeout: u64,
+    ai: bool
+}
+
 /// This lock ensures that we only have one instance running at a time.
 static INSTANCE: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
@@ -448,15 +468,17 @@ where
 
 /// `canonical` in Lean.
 #[no_mangle]
-pub unsafe extern "C" fn canonical(decl: *const LeanDecl, timeout: u64, count: usize, ai: u8) -> *const LeanResult {
+pub unsafe extern "C" fn canonical(decl: *const LeanDecl, settings: *const LeanSettings) -> *const LeanResult {
     let instance = INSTANCE.lock().unwrap();
     to_lean_result(Some(instance), || {
         let ir_decl = to_ir_decl(decl);
         let (tx, rx) = mpsc::channel();
+        let count = (*settings).count;
 
         let (problem, tokens) = ir_decl.to_problem();
-        if ai != 0 { canonical_core::ai::start(&tokens); }
+        if (*settings).ai { canonical_core::ai::start(&tokens); }
         let mut prover = Prover::new(problem.downgrade(), RUN.clone());
+        let mut histogram = tokens.histogram();
 
         let start = SystemTime::now();
 
@@ -466,19 +488,27 @@ pub unsafe extern "C" fn canonical(decl: *const LeanDecl, timeout: u64, count: u
             let mut found = Vec::new();
             let root = prover.search_root.clone();
             let _ = prover.restore(&mut vec![root], &mut vec![solutions], &mut |prover| {
+                if found.is_empty() { ai::count(&prover.meta.downgrade(), &mut histogram); }
                 found.push(IRExpr::from(&*prover));
                 if found.len() < count { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
             });
             prover.backtrack(prover.search_root.clone());
-            (found, prover.search_root.borrow().steps)
+            (found, histogram, prover.search_root.borrow().steps)
         });
 
-        let _ = rx.recv_timeout(Duration::from_secs(timeout));
+        let _ = rx.recv_timeout(Duration::from_secs((*settings).timeout));
         RUN.flag.store(false, Ordering::Relaxed);
         match worker.join() {
-            Ok((v, steps)) => {
-                let terms = to_lean_array(&v.iter().map(|x| to_lean_expr(x) as *const LeanObject).collect());
+            Ok((v, histogram, steps)) => {
                 let time = SystemTime::now().duration_since(start).unwrap().as_secs_f32();
+                if let Some(save) = to_option((*settings).save).map(|save| save as *const LeanSave) {
+                    if steps >= (*save).steps && !v.is_empty() {
+                        let metadata = HashMap::from([("metadata".to_string(), to_string((*save).metadata)),
+                            ("steps".to_string(), steps.to_string()), ("time".to_string(), time.to_string())]);
+                        Symbols::new(&tokens).save(&histogram, metadata, Path::new(&to_string((*save).file)));
+                    }
+                }
+                let terms = to_lean_array(&v.iter().map(|x| to_lean_expr(x) as *const LeanObject).collect());
                 to_canonical_result(terms, steps, time) as *const LeanObject
             }
             Err(e) => {

@@ -3,8 +3,10 @@
 //! tokenization's paths and returns the weight matrix; burn-onnx compiles it in, weights
 //! included (see `build.rs`). It runs on the GPU when there is one it can use.
 
+use std::collections::HashMap;
 use std::iter;
 use std::panic;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,8 +15,10 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{Int, Tensor, TensorData};
 use burn::{Dispatch, DispatchDevice};
 use once_cell::sync::Lazy;
+use safetensors::{serialize_to_file, Dtype, tensor::TensorView};
 
-use crate::core::{Decl, Position};
+use crate::compiler::COMPILATION;
+use crate::core::{Decl, Meta, Position};
 use crate::memory::W;
 use crate::stats::WEIGHTS;
 
@@ -23,6 +27,36 @@ pub struct Tokenization {
     pub tokens: Vec<(Vec<Position>, W<Decl>)>,
     pub goals: Vec<W<Decl>>,
     pub premises: Vec<W<Decl>>
+}
+
+impl Tokenization {
+    /// A histogram without counts: for each goal and premise, 0 if `compile` found that they can
+    /// unify and 255 if not.
+    pub fn histogram(&self) -> Vec<Vec<u8>> {
+        let mut histogram = vec![vec![255; self.premises.len()]; self.goals.len()];
+        for (goal, contexts) in COMPILATION.load().iter().enumerate() {
+            for (context, indices) in contexts.iter().enumerate() {
+                let bindings = &self.goals[context].borrow().typ.as_ref().unwrap().borrow().bindings;
+                for &index in indices { histogram[goal][bindings.borrow()[index].borrow().index] = 0; }
+            }
+        }
+        histogram
+    }
+}
+
+/// Counts in `histogram[goal][premise]`, up to 254, each assignment of `premise` to a metavariable
+/// of type `goal` in the term at `meta`.
+pub fn count(meta: &W<Meta>, histogram: &mut [Vec<u8>]) {
+    let meta = meta.borrow();
+    let assignment = meta.assignment.as_ref().unwrap();
+    if let Some(typ) = &meta.typ {
+        if let Some(row) = histogram.get_mut(typ.0.borrow().index) {
+            if let Some(cell) = row.get_mut(assignment.decl.borrow().index) {
+                if *cell < 254 { *cell += 1; }
+            }
+        }
+    }
+    for arg in &assignment.args { count(&arg.downgrade(), histogram); }
 }
 
 #[allow(dead_code, clippy::all)]
@@ -88,6 +122,15 @@ impl Symbols {
             TensorData::new(paths.into_iter().flat_map(|mut p| { p.resize(length, PAD); p }).collect(), shape)
         });
         Symbols { token_positions, token_declarations, goals, premises }
+    }
+
+    /// Writes the model's inputs, the `histogram` of a proof and `metadata` to `file`.
+    pub fn save(&self, histogram: &[Vec<u8>], metadata: HashMap<String, String>, file: &Path) {
+        let histogram = TensorData::new(histogram.concat(), [histogram.len(), histogram[0].len()]);
+        let tensors = [("token_positions", &self.token_positions), ("token_declarations", &self.token_declarations),
+            ("goals", &self.goals), ("premises", &self.premises), ("histogram", &histogram)]
+            .map(|(name, data)| (name, TensorView::new(Dtype::U8, data.shape.to_vec(), data.as_bytes()).unwrap()));
+        serialize_to_file(tensors, Some(metadata), file).unwrap();
     }
 
     /// The model's inputs, on `device`.
