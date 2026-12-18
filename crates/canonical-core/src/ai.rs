@@ -5,12 +5,14 @@
 
 use std::collections::HashMap;
 use std::iter;
-use std::panic;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use burn::backend::wgpu::graphics::{AutoGraphicsApi, GraphicsApi};
+use burn::backend::wgpu::WgpuRuntime;
+use burn::cubecl::Runtime;
 use burn::tensor::backend::Backend;
 use burn::tensor::{Int, Tensor, TensorData};
 use burn::{Dispatch, DispatchDevice};
@@ -93,11 +95,10 @@ const PAD: u8 = 11;
 /// The model, on wgpu's GPU (Metal, Vulkan or DX12), loaded when first needed. The lock
 /// also keeps problems from running at once.
 static MODEL: Lazy<Mutex<(Model, DispatchDevice)>> = Lazy::new(|| {
-    let on = |device: DispatchDevice| (Model::from_embedded(&device), device);
     // Burn panics when wgpu has no adapter at all, not even a software one: use the CPU.
-    let model = panic::catch_unwind(|| on(DispatchDevice::default()))
-        .unwrap_or_else(|_| on(DispatchDevice::NdArray(Default::default())));
-    Mutex::new(model)
+    let none = WgpuRuntime::enumerate_all_devices(&AutoGraphicsApi::backend()).is_empty();
+    let device = if none { DispatchDevice::NdArray(Default::default()) } else { DispatchDevice::default() };
+    Mutex::new((Model::from_embedded(&device), device))
 });
 
 pub struct Symbols {

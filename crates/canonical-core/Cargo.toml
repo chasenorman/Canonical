@@ -13,7 +13,7 @@ thread_local_collect = "1.0.1"
 rustc-hash = "2.1.1"
 union-find = "0.4.4"
 # The model runs on wgpu's GPU, through Metal, Vulkan or DX12, or on NdArray if it has none.
-burn = { version = "0.21.0", default-features = false, features = ["std", "dispatch", "ndarray", "webgpu"] }
+burn = { version = "0.21.0", default-features = false, features = ["std", "dispatch", "ndarray", "webgpu", "cubecl"] }
 # The burn-onnx generated code loads its weights through `burn_store`.
 burn-store = "0.21.0"
 # Training examples are written as safetensors.
